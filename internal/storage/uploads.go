@@ -16,6 +16,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -64,6 +65,39 @@ type UploadSession struct {
 type uploadSessionRecord struct {
 	UploadSession
 	ExpectedSHA256 string
+}
+
+type keyedLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+var (
+	ownerRenameLocksMu sync.Mutex
+	ownerRenameLocks   = make(map[string]*keyedLock)
+)
+
+func (m *Manager) lockOwnerRename(ownerID string) func() {
+	key := filepath.Clean(m.dataDir) + "\x00" + ownerID
+	ownerRenameLocksMu.Lock()
+	kl := ownerRenameLocks[key]
+	if kl == nil {
+		kl = &keyedLock{}
+		ownerRenameLocks[key] = kl
+	}
+	kl.refs++
+	ownerRenameLocksMu.Unlock()
+
+	kl.mu.Lock()
+	return func() {
+		kl.mu.Unlock()
+		ownerRenameLocksMu.Lock()
+		kl.refs--
+		if kl.refs == 0 {
+			delete(ownerRenameLocks, key)
+		}
+		ownerRenameLocksMu.Unlock()
+	}
 }
 
 func (m *Manager) uploadsDir() string {
@@ -439,13 +473,13 @@ func (m *Manager) CompleteUpload(ctx context.Context, uploadID string) (string, 
 			_ = tmpFile.Close()
 			return "", 0, err
 		}
+		expected := expectedChunkSize(rec.TotalSize, rec.ChunkSize, i)
 		chunkPath := filepath.Join(sessionDir, fmt.Sprintf("chunk-%d", i))
-		n, err := appendChunkFile(mw, chunkPath)
+		n, err := appendChunkFile(mw, chunkPath, expected)
 		if err != nil {
 			_ = tmpFile.Close()
 			return "", 0, err
 		}
-		expected := expectedChunkSize(rec.TotalSize, rec.ChunkSize, i)
 		if n != expected {
 			_ = tmpFile.Close()
 			return "", 0, fmt.Errorf("%w: chunk %d size %d does not match expected %d", ErrInvalidChunk, i, n, expected)
@@ -466,15 +500,24 @@ func (m *Manager) CompleteUpload(ctx context.Context, uploadID string) (string, 
 		}
 	}
 
-	uniqueName, err := m.ResolveUniqueName(root, destRel, rec.Filename)
-	if err != nil {
+	var finalRel string
+	if err := func() error {
+		unlock := m.lockOwnerRename(rec.OwnerID)
+		defer unlock()
+
+		uniqueName, err := m.ResolveUniqueName(root, destRel, rec.Filename)
+		if err != nil {
+			return err
+		}
+		finalRel = joinRel(destRel, uniqueName)
+		if err := rootRename(root, userDir, tmpRel, finalRel); err != nil {
+			return mapRootErr(err)
+		}
+		cleanupRel = finalRel
+		return nil
+	}(); err != nil {
 		return "", 0, err
 	}
-	finalRel := joinRel(destRel, uniqueName)
-	if err := rootRename(root, userDir, tmpRel, finalRel); err != nil {
-		return "", 0, mapRootErr(err)
-	}
-	cleanupRel = finalRel
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
 	err = m.withImmediateTx(ctx, func(conn *sql.Conn) error {
@@ -797,7 +840,7 @@ func expectedChunkSize(totalSize, chunkSize int64, index int) int64 {
 	return remaining
 }
 
-func appendChunkFile(dst io.Writer, chunkPath string) (int64, error) {
+func appendChunkFile(dst io.Writer, chunkPath string, expected int64) (int64, error) {
 	info, err := os.Lstat(chunkPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -812,7 +855,16 @@ func appendChunkFile(dst io.Writer, chunkPath string) (int64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("open chunk file: %w", err)
 	}
-	n, copyErr := io.Copy(dst, f)
+	fInfo, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return 0, fmt.Errorf("stat open chunk file: %w", err)
+	}
+	if fInfo.Mode()&os.ModeSymlink != 0 || !fInfo.Mode().IsRegular() {
+		_ = f.Close()
+		return 0, fmt.Errorf("%w: chunk file is not a regular file", ErrInvalidPath)
+	}
+	n, copyErr := io.Copy(dst, io.LimitReader(f, expected+1))
 	closeErr := f.Close()
 	if copyErr != nil {
 		return n, fmt.Errorf("read chunk file: %w", copyErr)
@@ -854,18 +906,23 @@ func hasAllChunks(received []int, totalChunks int) bool {
 	if totalChunks == 0 {
 		return true
 	}
-	seen := make([]bool, totalChunks)
-	for _, idx := range received {
-		if idx >= 0 && idx < totalChunks {
-			seen[idx] = true
-		}
+	if totalChunks < 0 || len(received) < totalChunks {
+		return false
 	}
-	for _, ok := range seen {
-		if !ok {
+	expected := 0
+	for _, idx := range received {
+		if idx < expected {
+			continue
+		}
+		if idx != expected {
 			return false
 		}
+		expected++
+		if expected == totalChunks {
+			return true
+		}
 	}
-	return true
+	return expected == totalChunks
 }
 
 func isUploadExpired(expiresAt string, now time.Time) bool {

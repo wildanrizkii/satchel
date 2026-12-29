@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -565,5 +566,110 @@ func TestCleanupExpiredUploadsDeletesTempDirs(t *testing.T) {
 	}
 	if _, err := m.GetUploadSession(ctx, active.ID); err != nil {
 		t.Fatalf("active session missing: %v", err)
+	}
+}
+
+func TestConcurrentUploadCompletionCollision(t *testing.T) {
+	m, _, _, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	payloads := [][]byte{
+		[]byte("payload-alpha-111"),
+		[]byte("payload-beta-2222"),
+	}
+	sessions := make([]UploadSession, len(payloads))
+	for i, data := range payloads {
+		sess, err := m.InitUpload(ctx, UploadInitRequest{
+			OwnerID:     ownerID,
+			DestRelPath: "",
+			Filename:    "same.txt",
+			TotalSize:   int64(len(data)),
+			ChunkSize:   64,
+		})
+		if err != nil {
+			t.Fatalf("InitUpload %d: %v", i, err)
+		}
+		if _, err := m.WriteChunk(ctx, sess.ID, 0, bytes.NewReader(data)); err != nil {
+			t.Fatalf("WriteChunk %d: %v", i, err)
+		}
+		sessions[i] = sess
+	}
+
+	type completeResult struct {
+		rel  string
+		size int64
+		err  error
+	}
+	results := make([]completeResult, len(sessions))
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i, sess := range sessions {
+		wg.Add(1)
+		go func(idx int, id string) {
+			defer wg.Done()
+			<-start
+			rel, size, err := m.CompleteUpload(ctx, id)
+			results[idx] = completeResult{rel: rel, size: size, err: err}
+		}(i, sess.ID)
+	}
+	close(start)
+	wg.Wait()
+
+	names := make([]string, len(results))
+	var totalWritten int64
+	for i, res := range results {
+		if res.err != nil {
+			t.Fatalf("CompleteUpload %d failed: %v", i, res.err)
+		}
+		names[i] = res.rel
+		totalWritten += res.size
+		if got := readUserFile(t, m, ownerID, res.rel); !bytes.Equal(got, payloads[i]) {
+			t.Fatalf("file %q content = %q, want %q", res.rel, got, payloads[i])
+		}
+	}
+	sort.Strings(names)
+	wantNames := []string{"same (1).txt", "same.txt"}
+	if !reflect.DeepEqual(names, wantNames) {
+		t.Fatalf("final names = %v, want %v", names, wantNames)
+	}
+	if used := getUserUsedBytes(t, m, ownerID); used != totalWritten {
+		t.Fatalf("used_bytes = %d, want %d", used, totalWritten)
+	}
+}
+
+func TestHasAllChunksConstantSpace(t *testing.T) {
+	if hasAllChunks(nil, 1<<40) {
+		t.Fatal("expected false for huge totalChunks with nil received")
+	}
+	short := []int{0, 1}
+	if hasAllChunks(short, 1<<40) {
+		t.Fatal("expected false for huge totalChunks with short received")
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if hasAllChunks(short, 1<<40) {
+			t.Fatal("unexpected true")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocations, got %v", allocs)
+	}
+
+	cases := []struct {
+		name     string
+		received []int
+		total    int
+		want     bool
+	}{
+		{"zero total", nil, 0, true},
+		{"negative total", nil, -1, false},
+		{"exact match", []int{0, 1, 2}, 3, true},
+		{"duplicates and out of range", []int{-1, 0, 0, 1, 2, 99}, 3, true},
+		{"gap with duplicate", []int{0, 2, 2}, 3, false},
+		{"missing tail with duplicate", []int{0, 1, 1}, 3, false},
+	}
+	for _, tc := range cases {
+		if got := hasAllChunks(tc.received, tc.total); got != tc.want {
+			t.Errorf("%s: hasAllChunks(%v, %d) = %v, want %v", tc.name, tc.received, tc.total, got, tc.want)
+		}
 	}
 }
