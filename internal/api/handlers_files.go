@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"satchel/internal/auth"
 	"satchel/internal/storage"
 )
 
@@ -201,6 +202,7 @@ func (s *server) handleFilesCopy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	extendDeadlines(w, false, true)
 	results, totalAdded, err := s.storage.CopyPathsWithQuota(r.Context(), u.ID, paths, body.DestDir, u.QuotaBytes)
 	ip := s.clientIP(r)
 	for _, res := range results {
@@ -447,12 +449,10 @@ func (s *server) handleUploadsInit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	ip := s.clientIP(r)
-	if !s.uploadRL.Allow(ip) {
+	if !s.uploadRL.Reserve(auth.RateLimitIP(s.clientIP(r))) {
 		writeError(w, http.StatusTooManyRequests, "too many upload requests")
 		return
 	}
-	s.uploadRL.RecordFailure(ip)
 
 	var body struct {
 		DestRelPath    string `json:"dest_rel_path"`
@@ -534,7 +534,7 @@ func (s *server) handleUploadsComplete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.uploadRL.Reserve(s.clientIP(r)) {
+	if !s.uploadRL.Reserve(auth.RateLimitIP(s.clientIP(r))) {
 		writeError(w, http.StatusTooManyRequests, "too many upload requests")
 		return
 	}

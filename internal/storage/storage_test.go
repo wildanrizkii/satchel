@@ -744,3 +744,75 @@ func (n *sqlNullString) Scan(src any) error {
 	}
 	return nil
 }
+
+func TestRestoreTrashCollisionRebindsActiveShares(t *testing.T) {
+	m, database, _, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	writeUserFile(t, m, ownerID, "secret/data.txt", []byte("original"))
+	writeUserFile(t, m, ownerID, "secret2/keep.txt", []byte("k"))
+	writeUserFile(t, m, ownerID, "p_100%/wild.txt", []byte("w"))
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	insertShare := func(id, target string) {
+		t.Helper()
+		if _, err := database.Exec(
+			`INSERT INTO shares (id, token, owner_id, target_rel_path, target_kind, mode, permission, created_at)
+			 VALUES (?, ?, ?, ?, 'file', 'token', 'viewer', ?)`,
+			id, "tok-"+id, ownerID, target, now,
+		); err != nil {
+			t.Fatalf("insert share %s: %v", id, err)
+		}
+	}
+	getTarget := func(id string) string {
+		t.Helper()
+		var target string
+		if err := database.QueryRow(`SELECT target_rel_path FROM shares WHERE id = ?`, id).Scan(&target); err != nil {
+			t.Fatalf("query share %s: %v", id, err)
+		}
+		return target
+	}
+
+	insertShare("s-root", "secret")
+	insertShare("s-child", "secret/data.txt")
+	insertShare("s-sibling", "secret2/keep.txt")
+	insertShare("s-case", "Secret/case.txt")
+	insertShare("s-wild", "p_100%/wild.txt")
+	insertShare("s-trap", "px1000/trap.txt")
+
+	secretItem, _, err := m.MoveToTrash(ctx, ownerID, "secret", ownerID, 30)
+	if err != nil {
+		t.Fatalf("MoveToTrash secret: %v", err)
+	}
+	wildItem, _, err := m.MoveToTrash(ctx, ownerID, "p_100%", ownerID, 30)
+	if err != nil {
+		t.Fatalf("MoveToTrash p_100%%: %v", err)
+	}
+
+	// Recreate files at the original paths so restoring triggers collision renames.
+	writeUserFile(t, m, ownerID, "secret/data.txt", []byte("new-private"))
+	writeUserFile(t, m, ownerID, "p_100%/wild.txt", []byte("new-wild"))
+
+	restoredSecret, _, err := m.RestoreTrash(ctx, ownerID, secretItem.ID)
+	if err != nil || restoredSecret != "secret (1)" {
+		t.Fatalf("RestoreTrash secret = (%q, %v), want (secret (1), nil)", restoredSecret, err)
+	}
+	restoredWild, _, err := m.RestoreTrash(ctx, ownerID, wildItem.ID)
+	if err != nil || restoredWild != "p_100% (1)" {
+		t.Fatalf("RestoreTrash p_100%% = (%q, %v), want (p_100%% (1), nil)", restoredWild, err)
+	}
+
+	want := map[string]string{
+		"s-root":    "secret (1)",
+		"s-child":   "secret (1)/data.txt",
+		"s-sibling": "secret2/keep.txt",
+		"s-case":    "Secret/case.txt",
+		"s-wild":    "p_100% (1)/wild.txt",
+		"s-trap":    "px1000/trap.txt",
+	}
+	for id, w := range want {
+		if got := getTarget(id); got != w {
+			t.Errorf("share %s target_rel_path = %q, want %q", id, got, w)
+		}
+	}
+}

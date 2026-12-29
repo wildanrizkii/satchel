@@ -367,9 +367,12 @@ func (m *Manager) CopyPathsWithQuota(ctx context.Context, ownerID string, rawPat
 		return nil, 0, fmt.Errorf("%w: paths is required", ErrInvalidPath)
 	}
 
-	// Serialize per-owner copies and reserve bytes up front so concurrent copies and uploads cannot exceed quota.
-	unlock := m.lockOwnerQuota(ownerID)
-	defer unlock()
+	// Lock order: always acquire lockOwnerQuota before lockOwnerRename to avoid deadlocks
+	// while preventing Move/Rename/RestoreTrash/CompleteUpload from mutating sources mid-copy.
+	unlockQuota := m.lockOwnerQuota(ownerID)
+	defer unlockQuota()
+	unlockRename := m.lockOwnerRename(ownerID)
+	defer unlockRename()
 
 	incoming, err := m.calcPathsSize(ownerID, rawPaths)
 	if err != nil {
@@ -377,6 +380,7 @@ func (m *Manager) CopyPathsWithQuota(ctx context.Context, ownerID string, rawPat
 	}
 
 	nowStr := time.Now().UTC().Format(time.RFC3339)
+	var effQuota int64
 	if err := m.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var usedBytes int64
 		if err := conn.QueryRowContext(
@@ -389,9 +393,10 @@ func (m *Manager) CopyPathsWithQuota(ctx context.Context, ownerID string, rawPat
 			}
 			return fmt.Errorf("lookup user quota usage: %w", err)
 		}
-		effQuota, err := resolveEffectiveQuota(ctx, conn, quotaLimit)
-		if err != nil {
-			return err
+		var qErr error
+		effQuota, qErr = resolveEffectiveQuota(ctx, conn, quotaLimit)
+		if qErr != nil {
+			return qErr
 		}
 		if effQuota == 0 {
 			return ErrReadOnlyQuota
@@ -438,7 +443,30 @@ func (m *Manager) CopyPathsWithQuota(ctx context.Context, ownerID string, rawPat
 
 	if diff := totalAdded - incoming; diff != 0 {
 		adjNow := time.Now().UTC().Format(time.RFC3339)
+		overQuota := false
 		_ = m.withImmediateTx(context.Background(), func(conn *sql.Conn) error {
+			if diff > 0 && effQuota > 0 {
+				var usedBytes, reserved int64
+				if err := conn.QueryRowContext(context.Background(), `SELECT used_bytes FROM users WHERE id = ?`, ownerID).Scan(&usedBytes); err != nil {
+					return err
+				}
+				if err := conn.QueryRowContext(
+					context.Background(),
+					`SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE owner_id = ? AND expires_at > ?`,
+					ownerID, adjNow,
+				).Scan(&reserved); err != nil {
+					return err
+				}
+				if exceedsCap(effQuota, usedBytes, reserved, diff) {
+					overQuota = true
+					_, err := conn.ExecContext(
+						context.Background(),
+						`UPDATE users SET used_bytes = MAX(0, used_bytes - ?), updated_at = ? WHERE id = ?`,
+						incoming, adjNow, ownerID,
+					)
+					return err
+				}
+			}
 			_, err := conn.ExecContext(
 				context.Background(),
 				`UPDATE users SET used_bytes = MAX(0, used_bytes + ?), updated_at = ? WHERE id = ?`,
@@ -446,6 +474,15 @@ func (m *Manager) CopyPathsWithQuota(ctx context.Context, ownerID string, rawPat
 			)
 			return err
 		})
+		if overQuota {
+			if root, _, rErr := m.OpenUserRoot(ownerID); rErr == nil {
+				for _, res := range results {
+					_ = rootRemoveAll(root, res.To)
+				}
+				_ = root.Close()
+			}
+			return nil, 0, ErrQuotaExceeded
+		}
 	}
 	if copyErr != nil {
 		return results, totalAdded, copyErr

@@ -143,6 +143,7 @@ func (s *server) handleAdminStorageRecalculate(w http.ResponseWriter, r *http.Re
 		UsedBytes int64  `json:"used_bytes"`
 	}
 	results := make([]recalcItem, 0, len(users))
+	extendDeadlines(w, false, true)
 	for _, u := range users {
 		total, err := s.storage.CalcUserUsage(u.ID)
 		if err != nil {

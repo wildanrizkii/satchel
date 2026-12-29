@@ -912,12 +912,10 @@ func (s *server) handlePublicShareDelete(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *server) handlePublicShareUploadInit(w http.ResponseWriter, r *http.Request) {
-	ip := s.clientIP(r)
-	if !s.uploadRL.Allow(ip) {
+	if !s.uploadRL.Reserve(auth.RateLimitIP(s.clientIP(r))) {
 		writeError(w, http.StatusTooManyRequests, "too many upload requests")
 		return
 	}
-	s.uploadRL.RecordFailure(ip)
 
 	var body struct {
 		DestRelPath    string `json:"dest_rel_path"`
@@ -1025,7 +1023,7 @@ func (s *server) handlePublicShareUploadPutChunk(w http.ResponseWriter, r *http.
 }
 
 func (s *server) handlePublicShareUploadComplete(w http.ResponseWriter, r *http.Request) {
-	if !s.uploadRL.Reserve(s.clientIP(r)) {
+	if !s.uploadRL.Reserve(auth.RateLimitIP(s.clientIP(r))) {
 		writeError(w, http.StatusTooManyRequests, "too many upload requests")
 		return
 	}

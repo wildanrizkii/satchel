@@ -232,15 +232,29 @@ func (m *Manager) RestoreTrash(ctx context.Context, ownerID, trashID string) (st
 		return "", 0, fmt.Errorf("restore trash blob: %w", err)
 	}
 
-	res, err := m.db.SQL().ExecContext(ctx, `DELETE FROM trash_items WHERE id = ? AND owner_id = ?`, trashID, ownerID)
+	err = m.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx, `DELETE FROM trash_items WHERE id = ? AND owner_id = ?`, trashID, ownerID)
+		if err != nil {
+			return fmt.Errorf("delete trash record: %w", err)
+		}
+		if affected, _ := res.RowsAffected(); affected == 0 {
+			return ErrNotFound
+		}
+		if destRel != cleanOrig && cleanOrig != "" {
+			if err := rebindSharesOnRestoreTx(ctx, conn, ownerID, cleanOrig, destRel); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			// Another request already deleted the trash row; remove the restored copy instead of writing back to trashPath.
+			_ = rootRemoveAll(root, destRel)
+			return "", 0, ErrNotFound
+		}
 		_ = movePath(destAbs, trashPath)
-		return "", 0, fmt.Errorf("delete trash record: %w", err)
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		// Another request already deleted the trash row; remove the restored copy instead of writing back to trashPath.
-		_ = rootRemoveAll(root, destRel)
-		return "", 0, ErrNotFound
+		return "", 0, err
 	}
 	return destRel, sizeBytes, nil
 }
@@ -334,19 +348,20 @@ func (m *Manager) removeTrashIDs(ctx context.Context, ids []string, ownerID stri
 
 		nowStr := time.Now().UTC().Format(time.RFC3339)
 		deleted := false
-		err := m.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		txCtx := context.WithoutCancel(ctx)
+		err := m.withImmediateTx(txCtx, func(conn *sql.Conn) error {
 			var itemOwner, origRel string
 			var sizeBytes int64
 			var scanErr error
 			if ownerID != "" {
 				scanErr = conn.QueryRowContext(
-					ctx,
+					txCtx,
 					`SELECT owner_id, original_rel_path, size_bytes FROM trash_items WHERE id = ? AND owner_id = ?`,
 					id, ownerID,
 				).Scan(&itemOwner, &origRel, &sizeBytes)
 			} else {
 				scanErr = conn.QueryRowContext(
-					ctx,
+					txCtx,
 					`SELECT owner_id, original_rel_path, size_bytes FROM trash_items WHERE id = ?`,
 					id,
 				).Scan(&itemOwner, &origRel, &sizeBytes)
@@ -358,19 +373,19 @@ func (m *Manager) removeTrashIDs(ctx context.Context, ids []string, ownerID stri
 				return fmt.Errorf("lookup trash record %s: %w", id, scanErr)
 			}
 
-			if _, err := conn.ExecContext(ctx, `DELETE FROM trash_items WHERE id = ? AND owner_id = ?`, id, itemOwner); err != nil {
+			if _, err := conn.ExecContext(txCtx, `DELETE FROM trash_items WHERE id = ? AND owner_id = ?`, id, itemOwner); err != nil {
 				return fmt.Errorf("delete trash record %s: %w", id, err)
 			}
 			if sizeBytes > 0 {
 				if _, err := conn.ExecContext(
-					ctx,
+					txCtx,
 					`UPDATE users SET used_bytes = MAX(0, used_bytes - ?), updated_at = ? WHERE id = ?`,
 					sizeBytes, nowStr, itemOwner,
 				); err != nil {
 					return fmt.Errorf("decrement user used_bytes for trash %s: %w", id, err)
 				}
 			}
-			if err := revokeSharesForDeletedPathTx(ctx, conn, itemOwner, origRel, nowStr); err != nil {
+			if err := revokeSharesForDeletedPathTx(txCtx, conn, itemOwner, origRel, nowStr); err != nil {
 				return err
 			}
 			deleted = true
@@ -437,6 +452,62 @@ func revokeSharesForDeletedPathTx(ctx context.Context, conn *sql.Conn, ownerID, 
 			nowStr, id, ownerID,
 		); err != nil {
 			return fmt.Errorf("revoke child share %s: %w", id, err)
+		}
+	}
+	return nil
+}
+
+func rebindSharesOnRestoreTx(ctx context.Context, conn *sql.Conn, ownerID, oldRel, newRel string) error {
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE shares SET target_rel_path = ? WHERE owner_id = ? AND revoked_at IS NULL AND target_rel_path = ?`,
+		newRel, ownerID, oldRel,
+	); err != nil {
+		return fmt.Errorf("rebind exact share on restore: %w", err)
+	}
+
+	prefix := oldRel + "/"
+	likePattern := trashLikeEscaper.Replace(prefix) + "%"
+	rows, err := conn.QueryContext(
+		ctx,
+		`SELECT id, target_rel_path FROM shares WHERE owner_id = ? AND revoked_at IS NULL AND target_rel_path LIKE ? ESCAPE '\'`,
+		ownerID, likePattern,
+	)
+	if err != nil {
+		return fmt.Errorf("query child shares on restore: %w", err)
+	}
+	type pathUpdate struct {
+		id      string
+		newPath string
+	}
+	var updates []pathUpdate
+	for rows.Next() {
+		var id, target string
+		if err := rows.Scan(&id, &target); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan child share on restore: %w", err)
+		}
+		if !strings.HasPrefix(target, prefix) {
+			continue
+		}
+		updates = append(updates, pathUpdate{
+			id:      id,
+			newPath: newRel + strings.TrimPrefix(target, oldRel),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate child shares on restore: %w", err)
+	}
+	rows.Close()
+
+	for _, upd := range updates {
+		if _, err := conn.ExecContext(
+			ctx,
+			`UPDATE shares SET target_rel_path = ? WHERE id = ? AND owner_id = ? AND revoked_at IS NULL`,
+			upd.newPath, upd.id, ownerID,
+		); err != nil {
+			return fmt.Errorf("rebind child share %s on restore: %w", upd.id, err)
 		}
 	}
 	return nil

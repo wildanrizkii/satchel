@@ -642,11 +642,20 @@ func (m *Manager) CleanupExpiredUploads(ctx context.Context) (int, error) {
 		if err := ValidateEntryName(id); err != nil {
 			return removed, fmt.Errorf("%w: invalid expired upload id", ErrInvalidPath)
 		}
+		// Re-check expiry/idle state inside DELETE so a session receiving chunk 0 right at 30m is spared.
+		res, err := m.db.SQL().ExecContext(
+			ctx,
+			`DELETE FROM upload_sessions WHERE id = ? AND (expires_at <= ? OR (received_chunks = '[]' AND created_at <= ?))`,
+			id, nowStr, idleCutoff,
+		)
+		if err != nil {
+			return removed, fmt.Errorf("delete expired upload %s: %w", id, err)
+		}
+		if affected, _ := res.RowsAffected(); affected == 0 {
+			continue
+		}
 		if err := m.removeUploadDirSafe(id); err != nil {
 			return removed, err
-		}
-		if _, err := m.db.SQL().ExecContext(ctx, `DELETE FROM upload_sessions WHERE id = ?`, id); err != nil {
-			return removed, fmt.Errorf("delete expired upload %s: %w", id, err)
 		}
 		removed++
 	}

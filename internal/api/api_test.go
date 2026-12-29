@@ -1573,3 +1573,96 @@ func TestUploadCompleteRateLimited(t *testing.T) {
 		t.Fatalf("share complete while limited = %d, want 429", r3.Code)
 	}
 }
+
+func TestUploadRateLimitIPv6Slash64AndAtomicReserve(t *testing.T) {
+	_, trustedNet, _ := net.ParseCIDR("127.0.0.1/32")
+	dataDir := t.TempDir()
+	cfg := config.Config{
+		ListenAddr:          ":0",
+		DataDir:             dataDir,
+		CookieSecure:        "auto",
+		BaseURL:             "http://satchel.local",
+		TrustedProxies:      []net.IPNet{*trustedNet},
+		ChunkBytes:          64 * 1024,
+		ShareMaxUploadBytes: 1024 * 1024,
+		ShareMaxFileBytes:   512 * 1024,
+		TrashDays:           30,
+	}
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	auditor := audit.NewLogger(database)
+	userStore := auth.NewUserStore(database)
+	sessionStore := auth.NewSessionStore(database, cfg.CookieSecure, cfg.TrustedProxies)
+	store := storage.NewManager(database, dataDir)
+	shareSvc := shares.NewService(database, store, userStore, cfg.ShareMaxUploadBytes, cfg.ShareMaxFileBytes)
+	h := api.NewHandler(api.Deps{
+		Cfg:      cfg,
+		DB:       database,
+		Audit:    auditor,
+		Users:    userStore,
+		Sessions: sessionStore,
+		UploadRL: auth.NewRateLimiter(2, time.Minute),
+		Storage:  store,
+		Shares:   shareSvc,
+	})
+	env := &testEnv{
+		t: t, cfg: cfg, db: database, audit: auditor,
+		users: userStore, sessions: sessionStore, storage: store, shares: shareSvc, handler: h,
+	}
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+	cookies := env.login("alice", "alice-pass-1")
+	env.writeUserFile(alice.ID, "drop/x.txt", []byte("x"))
+	sh, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "drop", Mode: shares.ModeToken, Permission: shares.PermUploader,
+	})
+	if err != nil {
+		t.Fatalf("create uploader share: %v", err)
+	}
+
+	// Parallel burst from distinct IPv6 addresses in the same /64 must admit at most 2 requests atomically.
+	var mu sync.Mutex
+	counts := map[int]int{}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "http://satchel.local/api/uploads",
+				strings.NewReader(`{"dest_rel_path":"","filename":"f`+itoa(idx)+`.bin","total_size":10}`))
+			req.RemoteAddr = "127.0.0.1:5000"
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Forwarded-For", "2001:db8:cafe:1::"+itoa(idx+1))
+			for _, c := range cookies {
+				req.AddCookie(c)
+			}
+			rec := httptest.NewRecorder()
+			env.handler.ServeHTTP(rec, req)
+			mu.Lock()
+			counts[rec.Code]++
+			mu.Unlock()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if counts[http.StatusCreated] != 2 || counts[http.StatusTooManyRequests] != 6 {
+		t.Fatalf("IPv6 /64 upload init burst counts = %+v, want 201:2 and 429:6", counts)
+	}
+
+	// Share upload init from another address in the same /64 must also be rejected with 429.
+	shareReq := httptest.NewRequest(http.MethodPost, "http://satchel.local/api/s/"+sh.Token+"/uploads",
+		strings.NewReader(`{"dest_rel_path":"","filename":"s.bin","total_size":10}`))
+	shareReq.RemoteAddr = "127.0.0.1:5000"
+	shareReq.Header.Set("Content-Type", "application/json")
+	shareReq.Header.Set("X-Forwarded-For", "2001:db8:cafe:1::ff")
+	shareRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(shareRec, shareReq)
+	if shareRec.Code != http.StatusTooManyRequests {
+		t.Fatalf("share upload init in same IPv6 /64 = %d, want 429", shareRec.Code)
+	}
+}
