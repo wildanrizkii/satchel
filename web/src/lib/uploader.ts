@@ -317,10 +317,24 @@ export class UploadQueue {
 
   cancelAll() {
     for (const task of this.tasks) {
-      if (task.status === "queued" || task.status === "initializing" || task.status === "uploading") {
+      if (
+        task.status === "queued" ||
+        task.status === "initializing" ||
+        task.status === "uploading" ||
+        task.status === "completing"
+      ) {
         this.cancel(task.id);
       }
     }
+  }
+
+  reset() {
+    for (const controller of this.controllers.values()) {
+      controller.abort();
+    }
+    this.controllers.clear();
+    this.tasks = [];
+    this.callbacks = {};
   }
 
   retry(taskId: string) {

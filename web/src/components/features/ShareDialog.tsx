@@ -11,6 +11,7 @@ import type {
   Share,
   ShareMode,
   SharePermission,
+  UpdateShareInput,
 } from "../../types";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
@@ -45,11 +46,13 @@ function toDatetimeLocalValue(iso: string | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-function fromDatetimeLocalValue(value: string): string | null {
-  if (!value.trim()) return null;
+function fromDatetimeLocalValue(value: string): { value: string | null; error: string | null } {
+  if (!value.trim()) return { value: null, error: null };
   const d = new Date(value);
-  if (Number.isNaN(d.getTime())) return null;
-  return d.toISOString();
+  if (Number.isNaN(d.getTime())) {
+    return { value: null, error: "Format tanggal dan waktu tidak valid." };
+  }
+  return { value: d.toISOString(), error: null };
 }
 
 function bytesToGbInput(bytes: number | null | undefined): string {
@@ -255,6 +258,9 @@ export function ShareDialog({
   const saveMutation = useMutation({
     mutationFn: async () => {
       const parsedExpiry = fromDatetimeLocalValue(expiresAt);
+      if (parsedExpiry.error) {
+        throw new Error(`Kedaluwarsa: ${parsedExpiry.error}`);
+      }
       const parsedMaxDownloads = parseOptionalInt(maxDownloads);
       if (parsedMaxDownloads.error) {
         throw new Error(`Batas unduhan: ${parsedMaxDownloads.error}`);
@@ -281,20 +287,38 @@ export function ShareDialog({
           : undefined;
 
       if (editShare) {
-        const payload = {
+        const payload: UpdateShareInput = {
           permission,
           label: label.trim(),
-          expires_at: parsedExpiry,
-          max_downloads: mode === "token" ? parsedMaxDownloads.value : null,
-          max_upload_bytes: mode === "token" && allowsUpload ? parsedMaxUpload.value : null,
-          max_file_size_bytes: mode === "token" && allowsUpload ? parsedMaxFile.value : null,
+          expires_at: parsedExpiry.value,
           users: usersPayload,
-          ...(mode === "token" && clearPasscode
-            ? { passcode: "" }
-            : mode === "token" && passcode.trim()
-              ? { passcode: passcode.trim() }
-              : {}),
         };
+        if (mode === "token") {
+          payload.max_downloads = parsedMaxDownloads.value;
+          if (allowsUpload) {
+            if (parsedMaxUpload.value !== null) {
+              payload.max_upload_bytes = parsedMaxUpload.value;
+            } else if (
+              editShare.max_upload_bytes !== null &&
+              editShare.max_upload_bytes !== undefined
+            ) {
+              payload.max_upload_bytes = null;
+            }
+            if (parsedMaxFile.value !== null) {
+              payload.max_file_size_bytes = parsedMaxFile.value;
+            } else if (
+              editShare.max_file_size_bytes !== null &&
+              editShare.max_file_size_bytes !== undefined
+            ) {
+              payload.max_file_size_bytes = null;
+            }
+          }
+          if (clearPasscode) {
+            payload.passcode = "";
+          } else if (passcode.trim()) {
+            payload.passcode = passcode.trim();
+          }
+        }
         return api.updateShare(editShare.id, payload);
       }
 
@@ -307,7 +331,7 @@ export function ShareDialog({
         mode,
         permission,
         passcode: mode === "token" && passcode.trim() ? passcode.trim() : undefined,
-        expires_at: parsedExpiry,
+        expires_at: parsedExpiry.value,
         max_downloads: mode === "token" ? parsedMaxDownloads.value : null,
         max_upload_bytes: mode === "token" && allowsUpload ? parsedMaxUpload.value : null,
         max_file_size_bytes: mode === "token" && allowsUpload ? parsedMaxFile.value : null,
@@ -519,7 +543,7 @@ export function ShareDialog({
 
                 {userSearch.trim().length > 0 && (
                   <div className="max-h-44 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-sm">
-                    {directoryQuery.isLoading ? (
+                    {userSearch.trim() !== debouncedQuery || directoryQuery.isLoading ? (
                       <div className="flex items-center gap-2 px-3 py-2.5 text-xs text-[var(--fg-muted)]">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                         Mencari pengguna...
@@ -678,34 +702,66 @@ export function ShareDialog({
                   </div>
                 </div>
 
-                {allowsUpload && (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    <div className="space-y-1.5">
-                      <Label htmlFor="share-max-upload-gb">Batas total unggahan (GB)</Label>
-                      <Input
-                        id="share-max-upload-gb"
-                        type="number"
-                        min={0}
-                        step="any"
-                        value={maxUploadGb}
-                        onChange={(e) => setMaxUploadGb(e.target.value)}
-                        placeholder="Default server"
-                      />
+                {allowsUpload && (() => {
+                  const hadUploadCap =
+                    editShare?.max_upload_bytes !== null &&
+                    editShare?.max_upload_bytes !== undefined;
+                  const hadFileCap =
+                    editShare?.max_file_size_bytes !== null &&
+                    editShare?.max_file_size_bytes !== undefined;
+                  const isUpgradingFromViewer = isEditing && editShare?.permission === "viewer";
+                  const uploadPlaceholder = !isEditing || isUpgradingFromViewer
+                    ? "Default server"
+                    : hadUploadCap
+                      ? "Kosongkan untuk tanpa batas"
+                      : "Tanpa batas";
+                  const filePlaceholder = !isEditing || isUpgradingFromViewer
+                    ? "Default server"
+                    : hadFileCap
+                      ? "Kosongkan untuk tanpa batas"
+                      : "Tanpa batas";
+
+                  return (
+                    <div className="space-y-1.5 pt-1">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div className="space-y-1.5">
+                          <Label htmlFor="share-max-upload-gb">Batas total unggahan (GB)</Label>
+                          <Input
+                            id="share-max-upload-gb"
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={maxUploadGb}
+                            onChange={(e) => setMaxUploadGb(e.target.value)}
+                            placeholder={uploadPlaceholder}
+                          />
+                        </div>
+                        <div className="space-y-1.5">
+                          <Label htmlFor="share-max-file-gb">Batas per file (GB)</Label>
+                          <Input
+                            id="share-max-file-gb"
+                            type="number"
+                            min={0}
+                            step="any"
+                            value={maxFileSizeGb}
+                            onChange={(e) => setMaxFileSizeGb(e.target.value)}
+                            placeholder={filePlaceholder}
+                          />
+                        </div>
+                      </div>
+                      {isEditing && (hadUploadCap || hadFileCap) && (
+                        <p className="text-xs text-[var(--fg-muted)]">
+                          Mengosongkan batas yang sudah diatur akan menghapus batas tersebut (tanpa batas).
+                        </p>
+                      )}
+                      {isUpgradingFromViewer && (
+                        <p className="text-xs text-[var(--fg-muted)]">
+                          Jika dibiarkan kosong saat mengaktifkan izin unggah, server akan memakai batas bawaan.
+                        </p>
+                      )}
                     </div>
-                    <div className="space-y-1.5">
-                      <Label htmlFor="share-max-file-gb">Batas per file (GB)</Label>
-                      <Input
-                        id="share-max-file-gb"
-                        type="number"
-                        min={0}
-                        step="any"
-                        value={maxFileSizeGb}
-                        onChange={(e) => setMaxFileSizeGb(e.target.value)}
-                        placeholder="Default server"
-                      />
-                    </div>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             )}
 

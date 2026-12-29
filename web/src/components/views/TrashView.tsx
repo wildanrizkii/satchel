@@ -60,6 +60,7 @@ export function TrashView() {
     mutationFn: (id: string) => api.deleteTrashPermanent(id),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["trash"] });
+      void queryClient.invalidateQueries({ queryKey: ["shares"] });
       toast.success("Item dihapus permanen.");
       setConfirmDelete(null);
     },
@@ -72,6 +73,7 @@ export function TrashView() {
     mutationFn: () => api.emptyTrash(),
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["trash"] });
+      void queryClient.invalidateQueries({ queryKey: ["shares"] });
       toast.success(`Sampah dikosongkan (${res.removed} item dihapus).`);
       setConfirmEmpty(false);
     },

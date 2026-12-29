@@ -164,19 +164,31 @@ export function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const uploadQueueRef = useRef<UploadQueue | null>(null);
 
+  const createUploadQueue = useCallback(
+    () =>
+      new UploadQueue({
+        onChange: (tasks) => setUploadTasks(tasks),
+        onFileComplete: (task) => {
+          void queryClient.invalidateQueries({ queryKey: ["files"] });
+          void queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
+          toast.success(`"${task.file.name}" berhasil diunggah.`);
+        },
+        onFileError: (task, error) => {
+          toast.error(`Gagal mengunggah "${task.file.name}": ${error}`);
+        },
+      }),
+    [queryClient],
+  );
+
   if (!uploadQueueRef.current) {
-    uploadQueueRef.current = new UploadQueue({
-      onChange: (tasks) => setUploadTasks(tasks),
-      onFileComplete: (task) => {
-        void queryClient.invalidateQueries({ queryKey: ["files"] });
-        void queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
-        toast.success(`"${task.file.name}" berhasil diunggah.`);
-      },
-      onFileError: (task, error) => {
-        toast.error(`Gagal mengunggah "${task.file.name}": ${error}`);
-      },
-    });
+    uploadQueueRef.current = createUploadQueue();
   }
+
+  const resetUploadQueue = useCallback(() => {
+    uploadQueueRef.current?.reset();
+    uploadQueueRef.current = createUploadQueue();
+    setUploadTasks([]);
+  }, [createUploadQueue]);
 
   const hasActiveUploads = uploadTasks.some(
     (t) =>
@@ -256,6 +268,7 @@ export function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      resetUploadQueue();
       queryClient.setQueryData(["auth", "me"], null);
       const current = readLocation();
       if (current.pathname !== "/login" && !current.pathname.startsWith("/s/")) {
@@ -264,13 +277,12 @@ export function App() {
       }
     });
     return () => setUnauthorizedHandler(null);
-  }, [navigate, queryClient]);
+  }, [navigate, queryClient, resetUploadQueue]);
 
   const logoutMutation = useMutation({
     mutationFn: () => api.logout(),
     onSuccess: () => {
-      uploadQueueRef.current?.cancelAll();
-      setUploadTasks([]);
+      resetUploadQueue();
       queryClient.clear();
       queryClient.setQueryData(["auth", "me"], null);
       setSearchValue("");

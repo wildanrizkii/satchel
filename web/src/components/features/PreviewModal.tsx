@@ -11,7 +11,7 @@ import {
   Loader2,
   Share2,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { api } from "../../lib/api";
 import { formatBytes, formatDateTime } from "../../lib/format";
 import type { FileEntry } from "../../types";
@@ -108,16 +108,21 @@ export function PreviewModal({
   }>({ loading: false, content: "", truncated: false, error: null });
 
   const category = entry ? classifyPreviewCategory(entry.name) : "binary";
+  const entryRelPath = entry?.rel_path ?? null;
+  const entrySize = entry?.size ?? 0;
   const shouldFetchText = Boolean(entry && (category === "text" || (category === "active" && showRawText)));
+
+  const getPreviewUrlRef = useRef(getPreviewUrl);
+  getPreviewUrlRef.current = getPreviewUrl;
 
   useEffect(() => {
     setShowRawText(false);
     setMediaError(false);
     setTextState({ loading: false, content: "", truncated: false, error: null });
-  }, [entry?.rel_path]);
+  }, [entryRelPath]);
 
   useEffect(() => {
-    if (!entry || !shouldFetchText) return;
+    if (!entryRelPath || !shouldFetchText) return;
     const controller = new AbortController();
     let active = true;
 
@@ -125,10 +130,10 @@ export function PreviewModal({
 
     const load = async () => {
       try {
-        const res = await fetch(getPreviewUrl(entry.rel_path, true), {
+        const res = await fetch(getPreviewUrlRef.current(entryRelPath, true), {
           credentials: "same-origin",
           signal: controller.signal,
-          headers: entry.size > MAX_TEXT_PREVIEW_BYTES ? { Range: `bytes=0-${MAX_TEXT_PREVIEW_BYTES - 1}` } : undefined,
+          headers: entrySize > MAX_TEXT_PREVIEW_BYTES ? { Range: `bytes=0-${MAX_TEXT_PREVIEW_BYTES - 1}` } : undefined,
         });
         if (!res.ok) {
           throw new Error(`Gagal memuat pratinjau (${res.status})`);
@@ -158,7 +163,7 @@ export function PreviewModal({
       active = false;
       controller.abort();
     };
-  }, [entry, getPreviewUrl, shouldFetchText]);
+  }, [entryRelPath, entrySize, shouldFetchText]);
 
   if (!entry) return null;
 
