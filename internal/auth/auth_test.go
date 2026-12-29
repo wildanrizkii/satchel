@@ -1,0 +1,508 @@
+package auth
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"satchel/internal/config"
+	"satchel/internal/db"
+)
+
+func openTestDB(t *testing.T) *db.DB {
+	t.Helper()
+	database, err := db.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("open test db: %v", err)
+	}
+	t.Cleanup(func() {
+		_ = database.Close()
+	})
+	return database
+}
+
+func TestPasswordHashAndVerify(t *testing.T) {
+	kdf, saltHex, hashHex, err := HashPassword("correct horse battery staple")
+	if err != nil {
+		t.Fatalf("HashPassword: %v", err)
+	}
+	if kdf != "pbkdf2-sha256" {
+		t.Fatalf("expected kdf pbkdf2-sha256, got %q", kdf)
+	}
+	if len(saltHex) != 64 {
+		t.Fatalf("expected 32-byte salt encoded as 64 hex chars, got %d", len(saltHex))
+	}
+	if len(hashHex) != 64 {
+		t.Fatalf("expected 32-byte hash encoded as 64 hex chars, got %d", len(hashHex))
+	}
+	if !VerifyPassword("correct horse battery staple", kdf, saltHex, hashHex) {
+		t.Fatal("expected VerifyPassword to accept matching password")
+	}
+	if VerifyPassword("wrong password", kdf, saltHex, hashHex) {
+		t.Fatal("expected VerifyPassword to reject wrong password")
+	}
+	if VerifyPassword("correct horse battery staple", "unknown", saltHex, hashHex) {
+		t.Fatal("expected VerifyPassword to reject unknown kdf")
+	}
+	if VerifyPassword("correct horse battery staple", kdf, "not-hex", hashHex) {
+		t.Fatal("expected VerifyPassword to reject malformed salt")
+	}
+
+	_, salt2, hash2, err := HashPassword("correct horse battery staple")
+	if err != nil {
+		t.Fatalf("second HashPassword: %v", err)
+	}
+	if saltHex == salt2 || hashHex == hash2 {
+		t.Fatal("expected unique random salt per call")
+	}
+}
+
+func TestBootstrapAdminIdempotent(t *testing.T) {
+	database := openTestDB(t)
+	store := NewUserStore(database)
+	ctx := context.Background()
+
+	if err := store.BootstrapAdmin(ctx, "", "secret"); err != nil {
+		t.Fatalf("empty username bootstrap: %v", err)
+	}
+	if err := store.BootstrapAdmin(ctx, "admin", ""); err != nil {
+		t.Fatalf("empty password bootstrap: %v", err)
+	}
+	count, err := store.Count(ctx)
+	if err != nil || count != 0 {
+		t.Fatalf("expected 0 users after blank bootstraps, got count=%d err=%v", count, err)
+	}
+
+	if err := store.BootstrapAdmin(ctx, "admin", "first-pass"); err != nil {
+		t.Fatalf("initial bootstrap: %v", err)
+	}
+	if err := store.BootstrapAdmin(ctx, "otheradmin", "second-pass"); err != nil {
+		t.Fatalf("repeat bootstrap: %v", err)
+	}
+	count, err = store.Count(ctx)
+	if err != nil || count != 1 {
+		t.Fatalf("expected exactly 1 user after repeat bootstrap, got count=%d err=%v", count, err)
+	}
+
+	u, err := store.Authenticate(ctx, "ADMIN", "first-pass")
+	if err != nil {
+		t.Fatalf("expected bootstrapped admin auth to succeed: %v", err)
+	}
+	if u.Role != "admin" {
+		t.Fatalf("expected role admin, got %q", u.Role)
+	}
+	if _, err := store.Authenticate(ctx, "otheradmin", "second-pass"); err == nil {
+		t.Fatal("expected repeat bootstrap user not to exist")
+	}
+}
+
+func TestUserCRUDAndAuthRejectsDisabled(t *testing.T) {
+	database := openTestDB(t)
+	store := NewUserStore(database)
+	ctx := context.Background()
+
+	quota := int64(1024)
+	created, err := store.CreateUser(ctx, "alice", "Alice Example", "user", "pass-123", &quota)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	if created.ID == "" || created.QuotaBytes == nil || *created.QuotaBytes != 1024 || created.Disabled {
+		t.Fatalf("unexpected created user: %+v", created)
+	}
+
+	if _, err := store.CreateUser(ctx, "ALICE", "Dup", "user", "pass-123", nil); err == nil {
+		t.Fatal("expected duplicate case-insensitive username error")
+	}
+	if _, err := store.CreateUser(ctx, "bob", "Bob", "superadmin", "pass-123", nil); err == nil {
+		t.Fatal("expected invalid role error")
+	}
+
+	if _, err := store.Authenticate(ctx, "alice", "pass-123"); err != nil {
+		t.Fatalf("Authenticate active user: %v", err)
+	}
+	if _, err := store.Authenticate(ctx, "alice", "bad-pass"); err == nil {
+		t.Fatal("expected wrong password to fail")
+	}
+
+	newName := "Alice Updated"
+	newPass := "pass-456"
+	var nilQuota *int64
+	disabled := true
+	updated, err := store.UpdateUser(ctx, created.ID, UserPatch{
+		DisplayName: &newName,
+		Password:    &newPass,
+		QuotaBytes:  &nilQuota,
+		Disabled:    &disabled,
+	})
+	if err != nil {
+		t.Fatalf("UpdateUser: %v", err)
+	}
+	if updated.DisplayName != "Alice Updated" || updated.QuotaBytes != nil || !updated.Disabled {
+		t.Fatalf("unexpected updated user: %+v", updated)
+	}
+
+	if _, err := store.Authenticate(ctx, "alice", "pass-456"); err == nil {
+		t.Fatal("expected disabled user authentication to fail")
+	}
+
+	if err := store.SetUsedBytes(ctx, created.ID, 500); err != nil {
+		t.Fatalf("SetUsedBytes: %v", err)
+	}
+	if err := store.UpdateUsedBytesDelta(ctx, created.ID, -900); err != nil {
+		t.Fatalf("UpdateUsedBytesDelta clamp: %v", err)
+	}
+	fetched, err := store.GetByID(ctx, created.ID)
+	if err != nil {
+		t.Fatalf("GetByID: %v", err)
+	}
+	if fetched.UsedBytes != 0 {
+		t.Fatalf("expected used_bytes clamped to 0, got %d", fetched.UsedBytes)
+	}
+	if err := store.UpdateUsedBytesDelta(ctx, created.ID, 250); err != nil {
+		t.Fatalf("UpdateUsedBytesDelta add: %v", err)
+	}
+	fetched, err = store.GetByID(ctx, created.ID)
+	if err != nil || fetched.UsedBytes != 250 {
+		t.Fatalf("expected used_bytes 250, got %d err=%v", fetched.UsedBytes, err)
+	}
+
+	all, err := store.ListAll(ctx)
+	if err != nil || len(all) != 1 {
+		t.Fatalf("expected 1 user from ListAll, got %d err=%v", len(all), err)
+	}
+
+	if err := store.DeleteUser(ctx, created.ID); err != nil {
+		t.Fatalf("DeleteUser: %v", err)
+	}
+	if _, err := store.GetByID(ctx, created.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}
+
+func TestSearchDirectoryExcludesDisabledAndHidesSecrets(t *testing.T) {
+	database := openTestDB(t)
+	store := NewUserStore(database)
+	ctx := context.Background()
+
+	self, err := store.CreateUser(ctx, "alice", "Alice Self", "user", "secret1", nil)
+	if err != nil {
+		t.Fatalf("create self: %v", err)
+	}
+	active, err := store.CreateUser(ctx, "alberto", "Alberto Active", "user", "secret2", nil)
+	if err != nil {
+		t.Fatalf("create active: %v", err)
+	}
+	off, err := store.CreateUser(ctx, "alex", "Alex Disabled", "user", "secret3", nil)
+	if err != nil {
+		t.Fatalf("create disabled: %v", err)
+	}
+	disabled := true
+	if _, err := store.UpdateUser(ctx, off.ID, UserPatch{Disabled: &disabled}); err != nil {
+		t.Fatalf("disable alex: %v", err)
+	}
+
+	results, err := store.SearchDirectory(ctx, "AL", self.ID, 20)
+	if err != nil {
+		t.Fatalf("SearchDirectory: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("expected 1 directory entry, got %+v", results)
+	}
+	if results[0] != (DirectoryEntry{ID: active.ID, Username: "alberto", DisplayName: "Alberto Active"}) {
+		t.Fatalf("unexpected directory entry: %+v", results[0])
+	}
+
+	// Verify SearchDirectory handles cap and non-matching wildcard escape cleanly.
+	wildcard, err := store.SearchDirectory(ctx, "100%", self.ID, 200)
+	if err != nil {
+		t.Fatalf("SearchDirectory wildcard: %v", err)
+	}
+	if len(wildcard) != 0 {
+		t.Fatalf("expected 0 results for literal percent, got %+v", wildcard)
+	}
+}
+
+func TestSessionCreateLookupDeleteAndPurge(t *testing.T) {
+	database := openTestDB(t)
+	users := NewUserStore(database)
+	sessions := NewSessionStore(database, "auto", nil)
+	ctx := context.Background()
+
+	u, err := users.CreateUser(ctx, "carol", "Carol", "user", "pw", nil)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	rawToken, exp, err := sessions.Create(ctx, u.ID, "192.168.1.5", "test-agent")
+	if err != nil {
+		t.Fatalf("Create session: %v", err)
+	}
+	if rawToken == "" || time.Until(exp) <= 23*time.Hour {
+		t.Fatalf("unexpected session token/exp: len=%d exp=%v", len(rawToken), exp)
+	}
+
+	var storedHash string
+	if err := database.QueryRow(`SELECT token_hash FROM sessions WHERE user_id = ?`, u.ID).Scan(&storedHash); err != nil {
+		t.Fatalf("query stored session: %v", err)
+	}
+	if storedHash == rawToken {
+		t.Fatal("raw session token must never be stored in database")
+	}
+
+	got, err := sessions.Lookup(ctx, rawToken)
+	if err != nil {
+		t.Fatalf("Lookup valid session: %v", err)
+	}
+	if got.ID != u.ID {
+		t.Fatalf("expected user %s, got %s", u.ID, got.ID)
+	}
+
+	// Stale last_seen_at (>1m) should be refreshed on Lookup.
+	stale := time.Now().UTC().Add(-5 * time.Minute).Format(time.RFC3339)
+	if _, err := database.Exec(`UPDATE sessions SET last_seen_at = ? WHERE token_hash = ?`, stale, storedHash); err != nil {
+		t.Fatalf("backdate last_seen_at: %v", err)
+	}
+	if _, err := sessions.Lookup(ctx, rawToken); err != nil {
+		t.Fatalf("Lookup stale session: %v", err)
+	}
+	var refreshed string
+	if err := database.QueryRow(`SELECT last_seen_at FROM sessions WHERE token_hash = ?`, storedHash).Scan(&refreshed); err != nil {
+		t.Fatalf("read refreshed last_seen_at: %v", err)
+	}
+	if refreshed == stale {
+		t.Fatal("expected last_seen_at to update when stale")
+	}
+
+	// Expired session must be rejected and purged.
+	expiredToken, _, err := sessions.Create(ctx, u.ID, "192.168.1.5", "old-agent")
+	if err != nil {
+		t.Fatalf("Create second session: %v", err)
+	}
+	past := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+	if _, err := database.Exec(`UPDATE sessions SET expires_at = ? WHERE token_hash != ?`, past, storedHash); err != nil {
+		t.Fatalf("expire second session: %v", err)
+	}
+	if _, err := sessions.Lookup(ctx, expiredToken); err == nil {
+		t.Fatal("expected expired session lookup to fail")
+	}
+	purged, err := sessions.PurgeExpired(ctx)
+	if err != nil || purged != 1 {
+		t.Fatalf("expected 1 purged session, got %d err=%v", purged, err)
+	}
+
+	// Disabled user must be rejected even while session is unexpired.
+	disabled := true
+	if _, err := users.UpdateUser(ctx, u.ID, UserPatch{Disabled: &disabled}); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	if _, err := sessions.Lookup(ctx, rawToken); err == nil {
+		t.Fatal("expected Lookup to reject disabled user")
+	}
+
+	if err := sessions.Delete(ctx, rawToken); err != nil {
+		t.Fatalf("Delete session: %v", err)
+	}
+	var remaining int
+	if err := database.QueryRow(`SELECT COUNT(*) FROM sessions`).Scan(&remaining); err != nil || remaining != 0 {
+		t.Fatalf("expected 0 sessions after delete, got %d err=%v", remaining, err)
+	}
+}
+
+func TestSessionCookieDualMode(t *testing.T) {
+	trusted, err := config.ParseTrustedProxies([]string{"127.0.0.1", "::1"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		mode       string
+		remoteAddr string
+		xfp        string
+		withTLS    bool
+		wantSecure bool
+	}{
+		{"lan http auto", "auto", "192.168.1.25:5555", "", false, false},
+		{"trusted proxy https auto", "auto", "127.0.0.1:4321", "https", false, true},
+		{"trusted proxy multi proto https auto", "auto", "127.0.0.1:4321", "https, http", false, true},
+		{"untrusted spoofed https auto", "auto", "203.0.113.9:9999", "https", false, false},
+		{"direct tls auto", "auto", "192.168.1.25:5555", "", true, true},
+		{"explicit secure 1", "1", "192.168.1.25:5555", "", false, true},
+		{"explicit insecure 0", "0", "127.0.0.1:4321", "https", true, false},
+	}
+
+	exp := time.Now().UTC().Add(time.Hour)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := NewSessionStore(nil, tc.mode, trusted)
+			req := httptest.NewRequest(http.MethodGet, "http://satchel.local/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			if tc.xfp != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.xfp)
+			}
+			if tc.withTLS {
+				req.TLS = &tls.ConnectionState{}
+			}
+			rec := httptest.NewRecorder()
+			store.SetCookie(rec, req, "tok123", exp)
+
+			cookies := rec.Result().Cookies()
+			if len(cookies) != 1 {
+				t.Fatalf("expected 1 cookie, got %d", len(cookies))
+			}
+			c := cookies[0]
+			if c.Name != "satchel_session" || c.Value != "tok123" || !c.HttpOnly || c.SameSite != http.SameSiteLaxMode || c.Path != "/" {
+				t.Fatalf("unexpected cookie attributes: %+v", c)
+			}
+			if c.Secure != tc.wantSecure {
+				t.Fatalf("expected Secure=%v, got %v", tc.wantSecure, c.Secure)
+			}
+
+			readReq := httptest.NewRequest(http.MethodGet, "http://satchel.local/", nil)
+			readReq.AddCookie(c)
+			if got := store.ReadCookie(readReq); got != "tok123" {
+				t.Fatalf("ReadCookie expected tok123, got %q", got)
+			}
+
+			clearRec := httptest.NewRecorder()
+			store.ClearCookie(clearRec, req)
+			cleared := clearRec.Result().Cookies()
+			if len(cleared) != 1 || cleared[0].MaxAge >= 0 || cleared[0].Secure != tc.wantSecure {
+				t.Fatalf("unexpected cleared cookie: %+v", cleared)
+			}
+		})
+	}
+}
+
+func TestClientIPIgnoresSpoofedHeadersFromUntrustedPeer(t *testing.T) {
+	trusted, err := config.ParseTrustedProxies([]string{"127.0.0.1", "10.0.0.0/8"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+
+	untrusted := httptest.NewRequest(http.MethodGet, "http://satchel.local/", nil)
+	untrusted.RemoteAddr = "203.0.113.9:12345"
+	untrusted.Header.Set("CF-Connecting-IP", "198.51.100.7")
+	untrusted.Header.Set("X-Forwarded-For", "198.51.100.8, 10.0.0.2")
+	if got := ClientIP(untrusted, trusted); got != "203.0.113.9" {
+		t.Fatalf("expected untrusted peer IP 203.0.113.9, got %q", got)
+	}
+
+	cfReq := httptest.NewRequest(http.MethodGet, "http://satchel.local/", nil)
+	cfReq.RemoteAddr = "127.0.0.1:4000"
+	cfReq.Header.Set("CF-Connecting-IP", "198.51.100.7")
+	cfReq.Header.Set("X-Forwarded-For", "198.51.100.9")
+	if got := ClientIP(cfReq, trusted); got != "198.51.100.7" {
+		t.Fatalf("expected CF-Connecting-IP 198.51.100.7, got %q", got)
+	}
+
+	// Right-to-left XFF walk skips trusted proxies and ignores spoofed leftmost entry.
+	xffReq := httptest.NewRequest(http.MethodGet, "http://satchel.local/", nil)
+	xffReq.RemoteAddr = "127.0.0.1:4000"
+	xffReq.Header.Set("X-Forwarded-For", "1.1.1.1, 198.51.100.42, 10.0.0.5")
+	if got := ClientIP(xffReq, trusted); got != "198.51.100.42" {
+		t.Fatalf("expected right-to-left XFF IP 198.51.100.42, got %q", got)
+	}
+}
+
+func TestCSRFAllowsSameEffectiveOriginAndAllowlist(t *testing.T) {
+	trusted, err := config.ParseTrustedProxies([]string{"127.0.0.1"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+	allowlist := []string{"https://files.example.org"}
+
+	cases := []struct {
+		name       string
+		remoteAddr string
+		host       string
+		xfp        string
+		origin     string
+		referer    string
+		fetchSite  string
+		want       bool
+	}{
+		{"trusted https origin", "127.0.0.1:9000", "satchel.example.com", "https", "https://satchel.example.com", "", "same-origin", true},
+		{"lan http origin", "192.168.1.50:9000", "192.168.1.10:8096", "", "http://192.168.1.10:8096", "", "", true},
+		{"allowlisted origin", "192.168.1.50:9000", "192.168.1.10:8096", "", "https://files.example.org", "", "", true},
+		{"evil origin rejected", "127.0.0.1:9000", "satchel.example.com", "https", "https://evil.example", "", "", false},
+		{"cross-site fetch rejected", "127.0.0.1:9000", "satchel.example.com", "https", "https://satchel.example.com", "", "cross-site", false},
+		{"untrusted spoofed scheme rejected", "203.0.113.9:9000", "satchel.example.com", "https", "https://satchel.example.com", "", "", false},
+		{"malformed origin rejected", "192.168.1.50:9000", "192.168.1.10:8096", "", "not-a-url", "", "", false},
+		{"same-origin referer allowed", "192.168.1.50:9000", "192.168.1.10:8096", "", "", "http://192.168.1.10:8096/login", "", true},
+		{"evil referer rejected", "192.168.1.50:9000", "192.168.1.10:8096", "", "", "https://evil.example/page", "", false},
+		{"no origin or referer allowed", "192.168.1.50:9000", "192.168.1.10:8096", "", "", "", "", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://"+tc.host+"/api/login", nil)
+			req.RemoteAddr = tc.remoteAddr
+			req.Host = tc.host
+			if tc.xfp != "" {
+				req.Header.Set("X-Forwarded-Proto", tc.xfp)
+			}
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			if tc.referer != "" {
+				req.Header.Set("Referer", tc.referer)
+			}
+			if tc.fetchSite != "" {
+				req.Header.Set("Sec-Fetch-Site", tc.fetchSite)
+			}
+			if got := IsSameOrigin(req, trusted, allowlist); got != tc.want {
+				t.Fatalf("IsSameOrigin = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRateLimiterBlocksAfterMaxAttempts(t *testing.T) {
+	rl := NewRateLimiter(3, 60*time.Millisecond)
+
+	for i := 0; i < 3; i++ {
+		if !rl.Allow("192.168.1.10") {
+			t.Fatalf("expected attempt %d to be allowed", i+1)
+		}
+		rl.RecordFailure("192.168.1.10")
+	}
+	if rl.Allow("192.168.1.10") {
+		t.Fatal("expected key to be blocked after maxAttempts failures")
+	}
+	if !rl.Allow("192.168.1.11") {
+		t.Fatal("expected unrelated key to remain allowed")
+	}
+
+	rl.Reset("192.168.1.10")
+	if !rl.Allow("192.168.1.10") {
+		t.Fatal("expected key to be allowed after Reset")
+	}
+
+	for i := 0; i < 3; i++ {
+		rl.RecordFailure("192.168.1.12")
+	}
+	if rl.Allow("192.168.1.12") {
+		t.Fatal("expected key to be blocked before window expires")
+	}
+	time.Sleep(80 * time.Millisecond)
+	if !rl.Allow("192.168.1.12") {
+		t.Fatal("expected key to be allowed after window expires")
+	}
+
+	capped := NewRateLimiter(2, time.Minute)
+	for i := 0; i < 2100; i++ {
+		capped.RecordFailure(fmt.Sprintf("ip-%d", i))
+	}
+	capped.mu.Lock()
+	n := len(capped.entries)
+	capped.mu.Unlock()
+	if n > 2048 {
+		t.Fatalf("expected rate limiter map capped at 2048, got %d", n)
+	}
+}
