@@ -1,0 +1,221 @@
+export type UserRole = "admin" | "user";
+
+export type EntryKind = "file" | "dir";
+
+export type ShareMode = "token" | "users";
+
+export type SharePermission = "viewer" | "uploader" | "editor";
+
+export type SortField = "name" | "size" | "modtime";
+
+export type SortDirection = "asc" | "desc";
+
+export interface User {
+  id: string;
+  username: string;
+  display_name: string;
+  role: UserRole;
+  quota_bytes: number | null;
+  used_bytes: number;
+  disabled: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuthSession {
+  user: User;
+  effective_quota_bytes: number;
+  chunk_size: number;
+  base_url: string;
+}
+
+export interface DirectoryEntry {
+  id: string;
+  username: string;
+  display_name: string;
+}
+
+export interface FileEntry {
+  name: string;
+  rel_path: string;
+  kind: EntryKind;
+  size: number;
+  mod_time: string;
+  mime_type: string;
+}
+
+export interface FileListResponse {
+  path: string;
+  entries: FileEntry[];
+}
+
+export interface FileSearchResponse {
+  entries: FileEntry[];
+  truncated: boolean;
+}
+
+export interface TrashItem {
+  id: string;
+  owner_id: string;
+  original_rel_path: string;
+  original_name: string;
+  kind: EntryKind;
+  size_bytes: number;
+  deleted_by_user_id: string | null;
+  deleted_at: string;
+  purge_after: string;
+}
+
+export interface ShareUser {
+  user_id: string;
+  username: string;
+  display_name: string;
+  permission_override: SharePermission | null;
+}
+
+export interface ShareUserInput {
+  user_id: string;
+  permission_override: SharePermission | null;
+}
+
+export interface Share {
+  id: string;
+  token: string;
+  owner_id: string;
+  owner_name: string;
+  target_rel_path: string;
+  target_kind: EntryKind;
+  mode: ShareMode;
+  permission: SharePermission;
+  has_passcode: boolean;
+  expires_at: string | null;
+  max_downloads: number | null;
+  download_count: number;
+  max_upload_bytes: number | null;
+  max_file_size_bytes: number | null;
+  uploaded_bytes: number;
+  revoked_at: string | null;
+  label: string;
+  created_at: string;
+  users: ShareUser[];
+  effective_perm?: SharePermission;
+  trashed: boolean;
+  broken: boolean;
+}
+
+export interface SharedWithMeItem {
+  token: string;
+  owner_name: string;
+  target_name: string;
+  target_kind: EntryKind;
+  effective_perm: SharePermission;
+  label: string;
+  expires_at: string | null;
+  created_at: string;
+}
+
+export interface PublicShareInfo {
+  token: string;
+  mode: ShareMode;
+  target_kind: EntryKind;
+  target_name: string;
+  effective_perm: SharePermission | "";
+  requires_passcode: boolean;
+  unlocked: boolean;
+  requires_login: boolean;
+  expires_at: string | null;
+  max_upload_bytes: number | null;
+  max_file_size_bytes: number | null;
+  uploaded_bytes: number;
+  chunk_size: number;
+  label: string;
+}
+
+export interface CreateShareInput {
+  target_rel_path: string;
+  mode: ShareMode;
+  permission: SharePermission;
+  passcode?: string;
+  expires_at?: string | null;
+  max_downloads?: number | null;
+  max_upload_bytes?: number | null;
+  max_file_size_bytes?: number | null;
+  label?: string;
+  users?: ShareUserInput[];
+}
+
+export interface UpdateShareInput {
+  permission?: SharePermission;
+  passcode?: string;
+  expires_at?: string | null;
+  max_downloads?: number | null;
+  max_upload_bytes?: number | null;
+  max_file_size_bytes?: number | null;
+  label?: string;
+  users?: ShareUserInput[];
+}
+
+export interface UploadSession {
+  id: string;
+  owner_id?: string;
+  share_id?: string;
+  dest_rel_path: string;
+  filename: string;
+  total_size: number;
+  chunk_size: number;
+  total_chunks: number;
+  received_chunks: number[];
+  expires_at: string;
+}
+
+export interface UploadCompleteResponse {
+  path: string;
+  size: number;
+}
+
+export interface AuditEntry {
+  id: number;
+  time: string;
+  actor_user_id: string | null;
+  share_id: string | null;
+  action: string;
+  status: string;
+  ip: string;
+  target_path: string;
+  details: string;
+}
+
+export interface AuditListResponse {
+  entries: AuditEntry[];
+  total: number;
+  page: number;
+  limit: number;
+}
+
+export interface AdminSettings {
+  trash_retention_days: number;
+  default_quota_bytes: number;
+  registration_disabled: boolean;
+}
+
+export interface CreateUserInput {
+  username: string;
+  display_name: string;
+  role: UserRole;
+  password: string;
+  quota_bytes?: number | null;
+}
+
+export interface UpdateUserInput {
+  display_name?: string;
+  role?: UserRole;
+  password?: string;
+  quota_bytes?: number | null;
+  disabled?: boolean;
+}
+
+export interface RecalculateResult {
+  user_id: string;
+  username: string;
+  used_bytes: number;
+}
