@@ -12,6 +12,7 @@ func clearSatchelEnv(t *testing.T) {
 		"SATCHEL_DATA_DIR",
 		"SATCHEL_COOKIE_SECURE",
 		"SATCHEL_TRUSTED_PROXIES",
+		"SATCHEL_TRUST_CF_CONNECTING_IP",
 		"SATCHEL_ALLOWED_ORIGINS",
 		"SATCHEL_ADMIN_USER",
 		"SATCHEL_ADMIN_PASSWORD",
@@ -45,6 +46,9 @@ func TestConfigDefaults(t *testing.T) {
 	}
 	if len(cfg.TrustedProxies) != 0 {
 		t.Errorf("TrustedProxies len = %d, want 0", len(cfg.TrustedProxies))
+	}
+	if cfg.TrustCFConnectingIP {
+		t.Errorf("TrustCFConnectingIP = true, want false")
 	}
 	if len(cfg.AllowedOrigins) != 0 {
 		t.Errorf("AllowedOrigins len = %d, want 0", len(cfg.AllowedOrigins))
@@ -125,6 +129,7 @@ func TestConfigCustomEnvAndValidation(t *testing.T) {
 	t.Setenv("SATCHEL_DATA_DIR", "/tmp/satchel-test")
 	t.Setenv("SATCHEL_COOKIE_SECURE", "1")
 	t.Setenv("SATCHEL_TRUSTED_PROXIES", "127.0.0.1, ::1")
+	t.Setenv("SATCHEL_TRUST_CF_CONNECTING_IP", "1")
 	t.Setenv("SATCHEL_ALLOWED_ORIGINS", "https://a.example, https://b.example/ , ")
 	t.Setenv("SATCHEL_ADMIN_USER", "admin")
 	t.Setenv("SATCHEL_ADMIN_PASSWORD", "secret")
@@ -151,6 +156,9 @@ func TestConfigCustomEnvAndValidation(t *testing.T) {
 	if len(cfg.TrustedProxies) != 2 {
 		t.Errorf("TrustedProxies len = %d, want 2", len(cfg.TrustedProxies))
 	}
+	if !cfg.TrustCFConnectingIP {
+		t.Errorf("TrustCFConnectingIP = false, want true")
+	}
 	if len(cfg.AllowedOrigins) != 2 || cfg.AllowedOrigins[0] != "https://a.example" || cfg.AllowedOrigins[1] != "https://b.example" {
 		t.Errorf("AllowedOrigins = %#v", cfg.AllowedOrigins)
 	}
@@ -172,6 +180,30 @@ func TestConfigCustomEnvAndValidation(t *testing.T) {
 	if cfg.TrashDays != 14 {
 		t.Errorf("TrashDays = %d", cfg.TrashDays)
 	}
+
+	t.Run("SATCHEL_TRUST_CF_CONNECTING_IP=true", func(t *testing.T) {
+		clearSatchelEnv(t)
+		t.Setenv("SATCHEL_TRUST_CF_CONNECTING_IP", "true")
+		got, err := Load()
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if !got.TrustCFConnectingIP {
+			t.Fatal("TrustCFConnectingIP = false, want true")
+		}
+	})
+
+	t.Run("SATCHEL_TRUST_CF_CONNECTING_IP=0", func(t *testing.T) {
+		clearSatchelEnv(t)
+		t.Setenv("SATCHEL_TRUST_CF_CONNECTING_IP", "0")
+		got, err := Load()
+		if err != nil {
+			t.Fatalf("Load() unexpected error: %v", err)
+		}
+		if got.TrustCFConnectingIP {
+			t.Fatal("TrustCFConnectingIP = true, want false")
+		}
+	})
 
 	invalid := []struct {
 		key string

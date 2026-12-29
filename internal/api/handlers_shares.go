@@ -286,8 +286,9 @@ func (s *server) handlePublicShareUnlock(w http.ResponseWriter, r *http.Request)
 	}
 
 	ip := s.clientIP(r)
-	shareKey := ip + ":" + token
-	if !s.shareRL.Allow(shareKey) || !s.shareIPRL.Allow(ip) {
+	rlIP := auth.RateLimitIP(ip)
+	shareKey := rlIP + "\x00" + token
+	if !s.shareRL.Reserve(shareKey) || !s.shareIPRL.Reserve(rlIP) {
 		writeError(w, http.StatusTooManyRequests, "too many passcode attempts")
 		return
 	}
@@ -295,8 +296,6 @@ func (s *server) handlePublicShareUnlock(w http.ResponseWriter, r *http.Request)
 	cookieVal, err := s.shares.VerifyPasscode(r.Context(), token, body.Passcode)
 	if err != nil {
 		if errors.Is(err, shares.ErrInvalidPasscode) {
-			s.shareRL.RecordFailure(shareKey)
-			s.shareIPRL.RecordFailure(ip)
 			s.logAudit(r.Context(), "", "", "share.unlock", "fail", ip, "", "invalid passcode")
 		}
 		writeShareErr(w, err)

@@ -77,8 +77,11 @@ Pastikan di `/etc/satchel.env`:
 ```env
 SATCHEL_COOKIE_SECURE=auto
 SATCHEL_TRUSTED_PROXIES=127.0.0.1,::1
+SATCHEL_TRUST_CF_CONNECTING_IP=0
 SATCHEL_BASE_URL=https://drive.domain.anda
 ```
+
+Setel `SATCHEL_TRUST_CF_CONNECTING_IP=1` hanya jika origin tidak dapat dijangkau langsung kecuali lewat Cloudflare Tunnel.
 
 ### Caddy
 
@@ -86,9 +89,12 @@ SATCHEL_BASE_URL=https://drive.domain.anda
 drive.domain.anda {
   reverse_proxy 127.0.0.1:8096 {
     flush_interval -1
+    header_up -CF-Connecting-IP
   }
 }
 ```
+
+Hapus header `CF-Connecting-IP` pada proxy non-Cloudflare (seperti `header_up -CF-Connecting-IP` di Caddy) agar klien tidak dapat memalsukan alamat IP saat header tersebut diaktifkan.
 
 ### Nginx
 
@@ -107,6 +113,7 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header CF-Connecting-IP "";
         proxy_buffering off;
         proxy_request_buffering off;
         proxy_read_timeout 300s;

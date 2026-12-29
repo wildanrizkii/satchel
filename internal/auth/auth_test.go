@@ -7,6 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -364,7 +367,8 @@ func TestSessionCookieDualMode(t *testing.T) {
 	}{
 		{"lan http auto", "auto", "192.168.1.25:5555", "", false, false},
 		{"trusted proxy https auto", "auto", "127.0.0.1:4321", "https", false, true},
-		{"trusted proxy multi proto https auto", "auto", "127.0.0.1:4321", "https, http", false, true},
+		{"trusted proxy multi proto https auto", "auto", "127.0.0.1:4321", "https, http", false, false},
+		{"trusted proxy multi proto trailing https auto", "auto", "127.0.0.1:4321", "http, https", false, true},
 		{"untrusted spoofed https auto", "auto", "203.0.113.9:9999", "https", false, false},
 		{"direct tls auto", "auto", "192.168.1.25:5555", "", true, true},
 		{"explicit secure 1", "1", "192.168.1.25:5555", "", false, true},
@@ -432,8 +436,14 @@ func TestClientIPIgnoresSpoofedHeadersFromUntrustedPeer(t *testing.T) {
 	cfReq.RemoteAddr = "127.0.0.1:4000"
 	cfReq.Header.Set("CF-Connecting-IP", "198.51.100.7")
 	cfReq.Header.Set("X-Forwarded-For", "198.51.100.9")
-	if got := ClientIP(cfReq, trusted); got != "198.51.100.7" {
-		t.Fatalf("expected CF-Connecting-IP 198.51.100.7, got %q", got)
+	if got := ClientIP(cfReq, trusted); got != "198.51.100.9" {
+		t.Fatalf("expected default ClientIP to ignore CF-Connecting-IP and use XFF 198.51.100.9, got %q", got)
+	}
+	if got := ClientIPWithOptions(cfReq, trusted, true); got != "198.51.100.7" {
+		t.Fatalf("expected ClientIPWithOptions(trustCF=true) CF-Connecting-IP 198.51.100.7, got %q", got)
+	}
+	if got := ClientIPWithOptions(untrusted, trusted, true); got != "203.0.113.9" {
+		t.Fatalf("expected ClientIPWithOptions(trustCF=true) to ignore CF-Connecting-IP from untrusted peer, got %q", got)
 	}
 
 	// Right-to-left XFF walk skips trusted proxies and ignores spoofed leftmost entry.
@@ -548,5 +558,121 @@ func TestRateLimiterBlocksAfterMaxAttempts(t *testing.T) {
 	capped.mu.Unlock()
 	if n > 2048 {
 		t.Fatalf("expected rate limiter map capped at 2048, got %d", n)
+	}
+}
+
+func TestEffectiveSchemeRightmostXFP(t *testing.T) {
+	trusted, err := config.ParseTrustedProxies([]string{"127.0.0.1"})
+	if err != nil {
+		t.Fatalf("ParseTrustedProxies: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		remoteAddr string
+		xfpHeaders []string
+		want       string
+	}{
+		{"single https", "127.0.0.1:4000", []string{"https"}, "https"},
+		{"rightmost http overrides spoofed https", "127.0.0.1:4000", []string{"https, http"}, "http"},
+		{"multiple headers rightmost http", "127.0.0.1:4000", []string{"https", "http"}, "http"},
+		{"multiple headers rightmost https", "127.0.0.1:4000", []string{"http", "https"}, "https"},
+		{"ignores trailing empty entries", "127.0.0.1:4000", []string{"http, https, , "}, "https"},
+		{"untrusted peer ignored", "203.0.113.9:4000", []string{"https"}, "http"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "http://satchel.local/", nil)
+			req.RemoteAddr = tc.remoteAddr
+			for _, v := range tc.xfpHeaders {
+				req.Header.Add("X-Forwarded-Proto", v)
+			}
+			if got := EffectiveScheme(req, trusted); got != tc.want {
+				t.Fatalf("EffectiveScheme = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRateLimitIP(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"198.51.100.7", "198.51.100.7"},
+		{"::ffff:198.51.100.7", "198.51.100.7"},
+		{"2001:db8:1:2:aaaa:bbbb:cccc:dddd", "2001:db8:1:2::/64"},
+		{"2001:db8:1:2::1", "2001:db8:1:2::/64"},
+		{"[2001:db8:1:2:9::ff]", "2001:db8:1:2::/64"},
+		{"not-an-ip", "not-an-ip"},
+	}
+	for _, tc := range cases {
+		if got := RateLimitIP(tc.in); got != tc.want {
+			t.Errorf("RateLimitIP(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestRateLimiterHashesKeysReserveAndEvictsColdEntries(t *testing.T) {
+	longKey := "198.51.100.1\x00" + strings.Repeat("a", 8192)
+	rl := NewRateLimiter(3, time.Minute)
+	if !rl.Reserve(longKey) {
+		t.Fatal("expected first Reserve to succeed")
+	}
+	rl.mu.Lock()
+	if len(rl.entries) != 1 {
+		rl.mu.Unlock()
+		t.Fatalf("expected 1 entry, got %d", len(rl.entries))
+	}
+	for k := range rl.entries {
+		if len(k) != 64 || k == longKey {
+			rl.mu.Unlock()
+			t.Fatalf("expected 64-char SHA-256 hex key, got len=%d", len(k))
+		}
+	}
+	rl.mu.Unlock()
+
+	// Concurrent Reserve must atomically admit at most maxAttempts callers.
+	burst := NewRateLimiter(5, time.Minute)
+	var admitted atomic.Int32
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 40; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if burst.Reserve("victim-key") {
+				admitted.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := admitted.Load(); got != 5 {
+		t.Fatalf("concurrent Reserve admitted %d, want 5", got)
+	}
+	if burst.Allow("victim-key") {
+		t.Fatal("expected victim-key to be blocked after Reserve exhausted maxAttempts")
+	}
+
+	// Eviction must drop fewest-attempt entries instead of hot locked-out victims.
+	ev := NewRateLimiter(3, time.Minute)
+	for i := 0; i < 3; i++ {
+		if !ev.Reserve("hot-victim") {
+			t.Fatalf("hot-victim reserve %d failed", i)
+		}
+	}
+	for i := 0; i < defaultMaxRateLimitKeys+50; i++ {
+		if !ev.Reserve(fmt.Sprintf("spray-%d", i)) {
+			t.Fatalf("spray-%d reserve failed", i)
+		}
+	}
+	if ev.Allow("hot-victim") {
+		t.Fatal("expected hot-victim to survive eviction of 1-attempt spray keys")
+	}
+	if ev.Reserve("hot-victim") {
+		t.Fatal("expected Reserve on hot-victim to remain blocked")
 	}
 }

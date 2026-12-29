@@ -27,8 +27,9 @@ const (
 	defaultCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self'; object-src 'none'; connect-src 'self'; frame-ancestors 'none'"
 	pdfCSP     = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; media-src 'self' blob:; frame-src 'self'; object-src 'none'; connect-src 'self'; frame-ancestors 'self'"
 
-	maxJSONBodyBytes = 1 << 20
-	shareCookieTTL   = 24 * time.Hour
+	maxJSONBodyBytes       = 1 << 20
+	shareCookieTTL         = 24 * time.Hour
+	defaultRequestDeadline = 30 * time.Second
 )
 
 type Deps struct {
@@ -103,6 +104,11 @@ func NewHandler(d Deps) http.Handler {
 
 func (s *server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rc := http.NewResponseController(w)
+		deadline := time.Now().Add(defaultRequestDeadline)
+		_ = rc.SetReadDeadline(deadline)
+		_ = rc.SetWriteDeadline(deadline)
+
 		h := w.Header()
 		h.Set("Content-Security-Policy", defaultCSP)
 		h.Set("X-Content-Type-Options", "nosniff")
@@ -163,7 +169,7 @@ func (s *server) serveStaticFile(w http.ResponseWriter, r *http.Request, name st
 }
 
 func (s *server) clientIP(r *http.Request) string {
-	return auth.ClientIP(r, s.cfg.TrustedProxies)
+	return auth.ClientIPWithOptions(r, s.cfg.TrustedProxies, s.cfg.TrustCFConnectingIP)
 }
 
 func (s *server) currentUser(r *http.Request) (*auth.User, bool) {

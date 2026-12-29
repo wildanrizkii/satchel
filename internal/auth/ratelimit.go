@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"sync"
 	"time"
 )
@@ -24,6 +26,11 @@ func NewRateLimiter(maxAttempts int, window time.Duration) *RateLimiter {
 	}
 }
 
+func hashRateLimitKey(key string) string {
+	sum := sha256.Sum256([]byte(key))
+	return hex.EncodeToString(sum[:])
+}
+
 func (rl *RateLimiter) Allow(key string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
@@ -31,32 +38,56 @@ func (rl *RateLimiter) Allow(key string) bool {
 	if rl.maxAttempts <= 0 {
 		return false
 	}
-	active := pruneTimestamps(rl.entries[key], time.Now().Add(-rl.window))
+	hk := hashRateLimitKey(key)
+	active := pruneTimestamps(rl.entries[hk], time.Now().Add(-rl.window))
 	if len(active) == 0 {
-		delete(rl.entries, key)
+		delete(rl.entries, hk)
 		return true
 	}
-	rl.entries[key] = active
+	rl.entries[hk] = active
 	return len(active) < rl.maxAttempts
+}
+
+func (rl *RateLimiter) Reserve(key string) bool {
+	rl.mu.Lock()
+	defer rl.mu.Unlock()
+
+	if rl.maxAttempts <= 0 {
+		return false
+	}
+	hk := hashRateLimitKey(key)
+	now := time.Now()
+	cutoff := now.Add(-rl.window)
+	active := pruneTimestamps(rl.entries[hk], cutoff)
+	if len(active) >= rl.maxAttempts {
+		rl.entries[hk] = active
+		return false
+	}
+	if _, exists := rl.entries[hk]; !exists && len(rl.entries) >= rl.maxKeys {
+		rl.evictLocked(cutoff)
+	}
+	rl.entries[hk] = append(active, now)
+	return true
 }
 
 func (rl *RateLimiter) RecordFailure(key string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
+	hk := hashRateLimitKey(key)
 	now := time.Now()
 	cutoff := now.Add(-rl.window)
-	active := pruneTimestamps(rl.entries[key], cutoff)
-	if _, exists := rl.entries[key]; !exists && len(rl.entries) >= rl.maxKeys {
+	active := pruneTimestamps(rl.entries[hk], cutoff)
+	if _, exists := rl.entries[hk]; !exists && len(rl.entries) >= rl.maxKeys {
 		rl.evictLocked(cutoff)
 	}
-	rl.entries[key] = append(active, now)
+	rl.entries[hk] = append(active, now)
 }
 
 func (rl *RateLimiter) Reset(key string) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	delete(rl.entries, key)
+	delete(rl.entries, hashRateLimitKey(key))
 }
 
 func (rl *RateLimiter) evictLocked(cutoff time.Time) {
@@ -71,19 +102,22 @@ func (rl *RateLimiter) evictLocked(cutoff time.Time) {
 	if len(rl.entries) < rl.maxKeys {
 		return
 	}
-	var oldestKey string
-	var oldestTime time.Time
+	var victimKey string
+	var victimCount int
+	var victimLast time.Time
 	first := true
 	for k, ts := range rl.entries {
-		last := ts[len(ts)-1]
-		if first || last.Before(oldestTime) {
-			oldestKey = k
-			oldestTime = last
+		count := len(ts)
+		last := ts[count-1]
+		if first || count < victimCount || (count == victimCount && last.Before(victimLast)) {
+			victimKey = k
+			victimCount = count
+			victimLast = last
 			first = false
 		}
 	}
 	if !first {
-		delete(rl.entries, oldestKey)
+		delete(rl.entries, victimKey)
 	}
 }
 

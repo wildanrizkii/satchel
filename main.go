@@ -69,8 +69,8 @@ func main() {
 		StaticFS: staticFS,
 	})
 
-	// Leave global ReadTimeout/WriteTimeout unset so long streaming uploads/downloads can run;
-	// short API handlers cap body sizes with MaxBytesReader and streaming routes clear deadlines.
+	// Leave global ReadTimeout/WriteTimeout unset so streaming uploads/downloads can run;
+	// securityMiddleware applies a 30s deadline and streaming routes extend it.
 	srv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           handler,
@@ -85,7 +85,7 @@ func main() {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		runCleanupLoop(ctx, sessionStore, store)
+		runCleanupLoop(ctx, sessionStore, store, auditor)
 	}()
 
 	errCh := make(chan error, 1)
@@ -115,7 +115,7 @@ func main() {
 	wg.Wait()
 }
 
-func runCleanupLoop(ctx context.Context, sessions *auth.SessionStore, store *storage.Manager) {
+func runCleanupLoop(ctx context.Context, sessions *auth.SessionStore, store *storage.Manager, auditor *audit.Logger) {
 	ticker := time.NewTicker(time.Hour)
 	defer ticker.Stop()
 
@@ -138,6 +138,11 @@ func runCleanupLoop(ctx context.Context, sessions *auth.SessionStore, store *sto
 				log.Printf("purge expired trash: %v", err)
 			} else if n > 0 {
 				log.Printf("purged %d expired trash items", n)
+			}
+			if n, err := auditor.Prune(ctx, 90, 50000); err != nil && ctx.Err() == nil {
+				log.Printf("prune audit logs: %v", err)
+			} else if n > 0 {
+				log.Printf("pruned %d audit log rows", n)
 			}
 		}
 	}

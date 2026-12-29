@@ -146,6 +146,47 @@ func (l *Logger) List(ctx context.Context, f Filter) ([]Entry, int, error) {
 	return entries, total, nil
 }
 
+func (l *Logger) Prune(ctx context.Context, maxAgeDays, maxRows int) (int64, error) {
+	tx, err := l.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin audit prune tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	var totalDeleted int64
+	if maxAgeDays > 0 {
+		cutoff := time.Now().UTC().AddDate(0, 0, -maxAgeDays).Format(time.RFC3339)
+		res, err := tx.ExecContext(ctx, `DELETE FROM audit_logs WHERE time < ?`, cutoff)
+		if err != nil {
+			return 0, fmt.Errorf("prune audit logs by age: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("audit prune age rows affected: %w", err)
+		}
+		totalDeleted += n
+	}
+	if maxRows > 0 {
+		res, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM audit_logs WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY time DESC, id DESC LIMIT ?)`,
+			maxRows,
+		)
+		if err != nil {
+			return 0, fmt.Errorf("prune audit logs by count: %w", err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("audit prune count rows affected: %w", err)
+		}
+		totalDeleted += n
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("commit audit prune tx: %w", err)
+	}
+	return totalDeleted, nil
+}
+
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
 func escapeLike(s string) string {

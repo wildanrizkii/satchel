@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"satchel/internal/db"
 )
@@ -130,5 +131,52 @@ func TestAuditRecordAndPaginate(t *testing.T) {
 	}
 	if total != 6 || len(all) != 6 {
 		t.Fatalf("expected 6 entries, got total=%d len=%d", total, len(all))
+	}
+}
+
+func TestAuditPruneAgeAndMaxRows(t *testing.T) {
+	database := openTestDB(t)
+	logger := NewLogger(database)
+	ctx := context.Background()
+
+	now := time.Now().UTC()
+	oldTime := now.AddDate(0, 0, -100).Format(time.RFC3339)
+	if err := logger.Record(ctx, Entry{Time: oldTime, Action: "old.event", Status: "ok", IP: "127.0.0.1", Details: "expired-1"}); err != nil {
+		t.Fatalf("record old 1: %v", err)
+	}
+	if err := logger.Record(ctx, Entry{Time: oldTime, Action: "old.event", Status: "ok", IP: "127.0.0.1", Details: "expired-2"}); err != nil {
+		t.Fatalf("record old 2: %v", err)
+	}
+
+	for i := 0; i < 5; i++ {
+		ts := now.Add(-time.Duration(10-i) * time.Minute).Format(time.RFC3339)
+		if err := logger.Record(ctx, Entry{
+			Time:    ts,
+			Action:  "recent.event",
+			Status:  "ok",
+			IP:      "127.0.0.1",
+			Details: fmt.Sprintf("recent-%d", i),
+		}); err != nil {
+			t.Fatalf("record recent %d: %v", i, err)
+		}
+	}
+
+	pruned, err := logger.Prune(ctx, 90, 3)
+	if err != nil {
+		t.Fatalf("Prune: %v", err)
+	}
+	if pruned != 4 {
+		t.Fatalf("Prune deleted %d rows, want 4", pruned)
+	}
+
+	entries, total, err := logger.List(ctx, Filter{Limit: 20})
+	if err != nil {
+		t.Fatalf("List after Prune: %v", err)
+	}
+	if total != 3 || len(entries) != 3 {
+		t.Fatalf("expected 3 remaining entries, got total=%d len=%d", total, len(entries))
+	}
+	if entries[0].Details != "recent-4" || entries[1].Details != "recent-3" || entries[2].Details != "recent-2" {
+		t.Fatalf("unexpected remaining entries: %+v", entries)
 	}
 }

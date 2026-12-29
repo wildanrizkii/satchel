@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 	"time"
@@ -918,5 +919,211 @@ func TestUploadIgnoresClientChunkSizeAndSubdirZipName(t *testing.T) {
 	}
 	if disp := zipRec.Header().Get("Content-Disposition"); !strings.Contains(disp, "nested.zip") {
 		t.Fatalf("subdir zip Content-Disposition = %q, want nested.zip", disp)
+	}
+}
+
+func TestTrustCFConnectingIPOption(t *testing.T) {
+	_, trustedNet, _ := net.ParseCIDR("127.0.0.1/32")
+
+	defaultEnv := newTestEnv(t, func(c *config.Config) {
+		c.TrustedProxies = []net.IPNet{*trustedNet}
+	})
+	_ = defaultEnv.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+
+	req1 := httptest.NewRequest(http.MethodPost, "http://satchel.local/api/auth/login",
+		strings.NewReader(`{"username":"alice","password":"alice-pass-1"}`))
+	req1.RemoteAddr = "127.0.0.1:4000"
+	req1.Header.Set("Content-Type", "application/json")
+	req1.Header.Set("CF-Connecting-IP", "198.51.100.77")
+	req1.Header.Set("X-Forwarded-For", "203.0.113.10")
+	rec1 := httptest.NewRecorder()
+	defaultEnv.handler.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("default login = %d %s", rec1.Code, rec1.Body.String())
+	}
+	logs1, _, err := defaultEnv.audit.List(context.Background(), audit.Filter{Action: "auth.login"})
+	if err != nil || len(logs1) != 1 || logs1[0].IP != "203.0.113.10" {
+		t.Fatalf("expected default audit IP 203.0.113.10, got %+v err=%v", logs1, err)
+	}
+
+	cfEnv := newTestEnv(t, func(c *config.Config) {
+		c.TrustedProxies = []net.IPNet{*trustedNet}
+		c.TrustCFConnectingIP = true
+	})
+	_ = cfEnv.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+
+	req2 := httptest.NewRequest(http.MethodPost, "http://satchel.local/api/auth/login",
+		strings.NewReader(`{"username":"alice","password":"alice-pass-1"}`))
+	req2.RemoteAddr = "127.0.0.1:4000"
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("CF-Connecting-IP", "198.51.100.77")
+	req2.Header.Set("X-Forwarded-For", "203.0.113.10")
+	rec2 := httptest.NewRecorder()
+	cfEnv.handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("trustCF login = %d %s", rec2.Code, rec2.Body.String())
+	}
+	logs2, _, err := cfEnv.audit.List(context.Background(), audit.Filter{Action: "auth.login"})
+	if err != nil || len(logs2) != 1 || logs2[0].IP != "198.51.100.77" {
+		t.Fatalf("expected trustCF audit IP 198.51.100.77, got %+v err=%v", logs2, err)
+	}
+}
+
+func TestLoginOversizedUsernameAnd429SkipsAudit(t *testing.T) {
+	env := newTestEnvWithLimiters(
+		t,
+		nil,
+		auth.NewRateLimiter(2, 15*time.Minute),
+		auth.NewRateLimiter(2, 15*time.Minute),
+	)
+	_ = env.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+
+	bigUser := strings.Repeat("x", 129)
+	recBig := env.doJSON(http.MethodPost, "http://satchel.local/api/auth/login", map[string]string{
+		"username": bigUser, "password": "wrong",
+	}, nil, nil)
+	if recBig.Code != http.StatusUnauthorized {
+		t.Fatalf("oversized username = %d, want 401", recBig.Code)
+	}
+	if logs, total, err := env.audit.List(context.Background(), audit.Filter{Action: "auth.login"}); err != nil || total != 0 {
+		t.Fatalf("expected oversized username not to write audit log, got total=%d logs=%+v err=%v", total, logs, err)
+	}
+
+	// Exhaust 2 attempts with wrong password -> 2 audit rows.
+	for i := 0; i < 2; i++ {
+		rec := env.doJSON(http.MethodPost, "http://satchel.local/api/auth/login", map[string]string{
+			"username": "alice", "password": "wrong",
+		}, nil, nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("wrong attempt %d = %d, want 401", i, rec.Code)
+		}
+	}
+	// Repeated 429 flood must not add audit_logs rows.
+	for i := 0; i < 5; i++ {
+		rec := env.doJSON(http.MethodPost, "http://satchel.local/api/auth/login", map[string]string{
+			"username": "alice", "password": "wrong",
+		}, nil, nil)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("rate-limited attempt %d = %d, want 429", i, rec.Code)
+		}
+	}
+	_, total, err := env.audit.List(context.Background(), audit.Filter{Action: "auth.login"})
+	if err != nil {
+		t.Fatalf("list audit: %v", err)
+	}
+	if total != 2 {
+		t.Fatalf("expected exactly 2 auth.login audit rows (no 429 rows), got %d", total)
+	}
+}
+
+func TestRateLimitConcurrentBurstAndIPv6Slash64(t *testing.T) {
+	_, trustedNet, _ := net.ParseCIDR("127.0.0.1/32")
+	env := newTestEnvWithLimiters(
+		t,
+		func(c *config.Config) {
+			c.TrustedProxies = []net.IPNet{*trustedNet}
+		},
+		auth.NewRateLimiter(3, 15*time.Minute),
+		auth.NewRateLimiter(3, 15*time.Minute),
+	)
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+	env.writeUserFile(alice.ID, "doc.txt", []byte("hi"))
+	sh, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "doc.txt", Mode: shares.ModeToken, Permission: shares.PermViewer, Passcode: "good-pass",
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+
+	// Parallel login burst must atomically admit at most 3 attempts to PBKDF2 (401); the rest get 429.
+	var mu sync.Mutex
+	loginCounts := map[int]int{}
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "http://satchel.local/api/auth/login",
+				strings.NewReader(`{"username":"alice","password":"wrong"}`))
+			req.RemoteAddr = "127.0.0.1:5000"
+			req.Header.Set("Content-Type", "application/json")
+			// Distinct IPv6 addresses inside the same /64 must share one bucket.
+			req.Header.Set("X-Forwarded-For", "2001:db8:cafe:1::"+itoa(idx+1))
+			rec := httptest.NewRecorder()
+			env.handler.ServeHTTP(rec, req)
+			mu.Lock()
+			loginCounts[rec.Code]++
+			mu.Unlock()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if loginCounts[http.StatusUnauthorized] != 3 || loginCounts[http.StatusTooManyRequests] != 9 {
+		t.Fatalf("login burst counts = %+v, want 401:3 and 429:9", loginCounts)
+	}
+
+	// Parallel share unlock burst across the same IPv6 /64 must admit at most 3 attempts (401).
+	shareCounts := map[int]int{}
+	start = make(chan struct{})
+	for i := 0; i < 12; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			req := httptest.NewRequest(http.MethodPost, "http://satchel.local/api/s/"+sh.Token+"/unlock",
+				strings.NewReader(`{"passcode":"wrong"}`))
+			req.RemoteAddr = "127.0.0.1:5000"
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Forwarded-For", "2001:db8:beef:42::"+itoa(idx+1))
+			rec := httptest.NewRecorder()
+			env.handler.ServeHTTP(rec, req)
+			mu.Lock()
+			shareCounts[rec.Code]++
+			mu.Unlock()
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if shareCounts[http.StatusUnauthorized] != 3 || shareCounts[http.StatusTooManyRequests] != 9 {
+		t.Fatalf("share unlock burst counts = %+v, want 401:3 and 429:9", shareCounts)
+	}
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	readDeadline  time.Time
+	writeDeadline time.Time
+}
+
+func (d *deadlineRecorder) SetReadDeadline(t time.Time) error {
+	d.readDeadline = t
+	return nil
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	d.writeDeadline = t
+	return nil
+}
+
+func TestNonStreamingRequestDeadlinesSet(t *testing.T) {
+	env := newTestEnv(t, nil)
+	before := time.Now()
+	req := httptest.NewRequest(http.MethodGet, "http://satchel.local/api/does-not-exist", nil)
+	req.RemoteAddr = "192.168.1.50:12345"
+	rec := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	env.handler.ServeHTTP(rec, req)
+
+	if rec.readDeadline.IsZero() || rec.writeDeadline.IsZero() {
+		t.Fatalf("expected non-zero read and write deadlines, got read=%v write=%v", rec.readDeadline, rec.writeDeadline)
+	}
+	readDur := rec.readDeadline.Sub(before)
+	writeDur := rec.writeDeadline.Sub(before)
+	if readDur < 25*time.Second || readDur > 35*time.Second {
+		t.Fatalf("unexpected read deadline offset: %v", readDur)
+	}
+	if writeDur < 25*time.Second || writeDur > 35*time.Second {
+		t.Fatalf("unexpected write deadline offset: %v", writeDur)
 	}
 }

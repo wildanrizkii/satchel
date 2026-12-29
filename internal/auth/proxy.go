@@ -7,7 +7,13 @@ import (
 	"strings"
 )
 
+var ipv6BucketMask = net.CIDRMask(64, 128)
+
 func ClientIP(r *http.Request, trusted []net.IPNet) string {
+	return ClientIPWithOptions(r, trusted, false)
+}
+
+func ClientIPWithOptions(r *http.Request, trusted []net.IPNet, trustCF bool) string {
 	remote := peerIP(r)
 	if remote == nil {
 		host, _, err := net.SplitHostPort(r.RemoteAddr)
@@ -20,9 +26,11 @@ func ClientIP(r *http.Request, trusted []net.IPNet) string {
 		return remote.String()
 	}
 
-	if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
-		if ip := net.ParseIP(cf); ip != nil {
-			return ip.String()
+	if trustCF {
+		if cf := strings.TrimSpace(r.Header.Get("CF-Connecting-IP")); cf != "" {
+			if ip := net.ParseIP(cf); ip != nil {
+				return ip.String()
+			}
 		}
 	}
 
@@ -50,15 +58,34 @@ func ClientIP(r *http.Request, trusted []net.IPNet) string {
 	return remote.String()
 }
 
+func RateLimitIP(rawIP string) string {
+	cleaned := strings.Trim(strings.TrimSpace(rawIP), "[]")
+	ip := net.ParseIP(cleaned)
+	if ip == nil {
+		return strings.TrimSpace(rawIP)
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		return ip4.String()
+	}
+	return (&net.IPNet{IP: ip.To16().Mask(ipv6BucketMask), Mask: ipv6BucketMask}).String()
+}
+
 func EffectiveScheme(r *http.Request, trusted []net.IPNet) string {
 	if r.TLS != nil {
 		return "https"
 	}
 	if isTrustedIP(peerIP(r), trusted) {
-		if xfp := r.Header.Get("X-Forwarded-Proto"); xfp != "" {
-			first, _, _ := strings.Cut(xfp, ",")
-			if strings.EqualFold(strings.TrimSpace(first), "https") {
-				return "https"
+		if xfp := strings.Join(r.Header.Values("X-Forwarded-Proto"), ","); xfp != "" {
+			parts := strings.Split(xfp, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if candidate == "" {
+					continue
+				}
+				if strings.EqualFold(candidate, "https") {
+					return "https"
+				}
+				return "http"
 			}
 		}
 	}

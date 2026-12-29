@@ -19,6 +19,7 @@ type Config struct {
 	DataDir             string
 	CookieSecure        string
 	TrustedProxies      []net.IPNet
+	TrustCFConnectingIP bool
 	AllowedOrigins      []string
 	AdminUser           string
 	AdminPassword       string
@@ -56,6 +57,10 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("invalid SATCHEL_TRUSTED_PROXIES: %w", err)
 		}
 		cfg.TrustedProxies = nets
+	}
+
+	if raw := strings.TrimSpace(os.Getenv("SATCHEL_TRUST_CF_CONNECTING_IP")); raw != "" {
+		cfg.TrustCFConnectingIP = raw == "1" || strings.EqualFold(raw, "true")
 	}
 
 	if raw := os.Getenv("SATCHEL_ALLOWED_ORIGINS"); raw != "" {

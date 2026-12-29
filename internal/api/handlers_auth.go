@@ -32,10 +32,15 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if len(body.Username) > 128 {
+		writeError(w, http.StatusUnauthorized, "invalid username or password")
+		return
+	}
+
 	ip := s.clientIP(r)
-	loginKey := ip + ":" + strings.ToLower(strings.TrimSpace(body.Username))
-	if !s.loginRL.Allow(loginKey) || !s.loginIPRL.Allow(ip) {
-		s.logAudit(r.Context(), "", "", "auth.login", "fail", ip, "", "rate limited")
+	rlIP := auth.RateLimitIP(ip)
+	loginKey := rlIP + "\x00" + strings.ToLower(strings.TrimSpace(body.Username))
+	if !s.loginRL.Reserve(loginKey) || !s.loginIPRL.Reserve(rlIP) {
 		writeError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
 	}
@@ -43,8 +48,6 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	user, err := s.users.Authenticate(r.Context(), body.Username, body.Password)
 	if err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
-			s.loginRL.RecordFailure(loginKey)
-			s.loginIPRL.RecordFailure(ip)
 			s.logAudit(r.Context(), "", "", "auth.login", "fail", ip, "", "invalid credentials")
 			writeError(w, http.StatusUnauthorized, "invalid username or password")
 			return
