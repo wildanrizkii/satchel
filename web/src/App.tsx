@@ -1,16 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertCircle, Shield } from "lucide-react";
+import { AlertCircle } from "lucide-react";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { NewFolderDialog } from "./components/features/FileContextModals";
 import { UploadTray } from "./components/features/UploadTray";
 import { AppShell, type AppRouteKey } from "./components/layout/AppShell";
-import { Badge } from "./components/ui/Badge";
 import { Button } from "./components/ui/Button";
 import { Skeleton } from "./components/ui/Skeleton";
 import { Toaster } from "./components/ui/Toaster";
+import { AdminView } from "./components/views/AdminView";
 import { DriveView } from "./components/views/DriveView";
 import { LoginView } from "./components/views/LoginView";
+import { PublicShareView } from "./components/views/PublicShareView";
 import { SharedByMeView } from "./components/views/SharedByMeView";
 import { SharedWithMeView } from "./components/views/SharedWithMeView";
 import { TrashView } from "./components/views/TrashView";
@@ -64,92 +65,6 @@ function routeKeyFromPathname(pathname: string): AppRouteKey | null {
 function readDrivePath(search: string): string {
   const raw = new URLSearchParams(search).get("path") ?? "";
   return raw.replace(/^\/+|\/+$/g, "");
-}
-
-function PublicSharePlaceholder({
-  token,
-  onNavigate,
-}: {
-  token: string;
-  onNavigate: (path: string) => void;
-}) {
-  const { data, isLoading, error } = useQuery({
-    queryKey: ["public-share", token],
-    queryFn: () => api.getPublicShare(token),
-    retry: false,
-  });
-
-  if (isLoading) {
-    return (
-      <main className="mx-auto flex min-h-dvh max-w-lg flex-col justify-center px-4 py-10">
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 space-y-3">
-          <Skeleton className="h-6 w-40" />
-          <Skeleton className="h-4 w-full" />
-          <Skeleton className="h-10 w-32" />
-        </div>
-      </main>
-    );
-  }
-
-  if (error) {
-    const status = error instanceof ApiError ? error.status : 0;
-    const message =
-      status === 404
-        ? "Tautan berbagi tidak ditemukan."
-        : status === 410
-          ? "Tautan berbagi ini sudah tidak berlaku atau telah dicabut."
-          : status === 403
-            ? "Anda tidak memiliki izin untuk membuka tautan ini."
-            : error instanceof Error
-              ? error.message
-              : "Gagal memuat tautan berbagi.";
-
-    return (
-      <main className="mx-auto flex min-h-dvh max-w-lg flex-col justify-center px-4 py-10">
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 space-y-4">
-          <div className="flex items-start gap-3">
-            <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-[var(--danger)]" aria-hidden="true" />
-            <div>
-              <h1 className="text-base font-semibold text-[var(--fg)]">Tidak dapat membuka tautan</h1>
-              <p className="mt-1 text-sm text-[var(--fg-muted)]">{message}</p>
-            </div>
-          </div>
-          <Button variant="secondary" onClick={() => onNavigate("/")}>
-            Kembali ke beranda
-          </Button>
-        </div>
-      </main>
-    );
-  }
-
-  return (
-    <main className="mx-auto flex min-h-dvh max-w-lg flex-col justify-center px-4 py-10">
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 space-y-4">
-        <div className="flex items-start justify-between gap-3">
-          <div className="min-w-0">
-            <h1 className="truncate text-lg font-semibold tracking-[-0.01em] text-[var(--fg)]">
-              {data?.target_name || "Item dibagikan"}
-            </h1>
-            {data?.label && (
-              <p className="mt-1 text-sm text-[var(--fg-muted)]">{data.label}</p>
-            )}
-          </div>
-          <Badge variant="neutral">{data?.target_kind === "dir" ? "Folder" : "File"}</Badge>
-        </div>
-        <p className="text-sm text-[var(--fg-muted)]">
-          Tampilan penjelajah tautan berbagi akan dilengkapi pada tahap berikutnya.
-        </p>
-        {data?.requires_login && !data.unlocked && (
-          <Button
-            variant="primary"
-            onClick={() => onNavigate(`/login?next=${encodeURIComponent(`/s/${token}`)}`)}
-          >
-            Masuk untuk membuka
-          </Button>
-        )}
-      </div>
-    </main>
-  );
 }
 
 export function App() {
@@ -325,9 +240,16 @@ export function App() {
   ]);
 
   if (shareToken) {
+    const cachedSession = queryClient.getQueryData<AuthSession | null>(["auth", "me"]);
     return (
       <>
-        <PublicSharePlaceholder token={shareToken} onNavigate={navigate} />
+        <PublicShareView
+          token={shareToken}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+          isAuthenticated={Boolean(cachedSession)}
+          onNavigate={navigate}
+        />
         <Toaster theme={theme} />
       </>
     );
@@ -432,23 +354,7 @@ export function App() {
   } else if (routeKey === "admin") {
     pageContent =
       session.user.role === "admin" ? (
-        <section className="mx-auto max-w-4xl view-enter">
-          <div className="mb-5">
-            <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)]">Admin</h1>
-            <p className="mt-1 text-sm text-[var(--fg-muted)]">
-              Kelola pengguna, kuota, pengaturan sistem, dan log audit.
-            </p>
-          </div>
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 text-center">
-            <div className="mx-auto mb-3 inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--surface-elevated)] text-[var(--fg-muted)]">
-              <Shield className="h-5 w-5" aria-hidden="true" />
-            </div>
-            <p className="text-sm font-medium text-[var(--fg)]">Segera hadir</p>
-            <p className="mt-1 text-sm text-[var(--fg-muted)]">
-              Halaman ini akan dilengkapi pada tahap berikutnya.
-            </p>
-          </div>
-        </section>
+        <AdminView currentUserId={session.user.id} />
       ) : (
         <section className="mx-auto max-w-lg rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center space-y-3 view-enter">
           <h1 className="text-lg font-semibold text-[var(--fg)]">Akses ditolak</h1>

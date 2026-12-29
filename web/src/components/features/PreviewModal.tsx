@@ -122,7 +122,7 @@ export function PreviewModal({
   }, [entryRelPath]);
 
   useEffect(() => {
-    if (!entryRelPath || !shouldFetchText) return;
+    if (entryRelPath === null || !shouldFetchText) return;
     const controller = new AbortController();
     let active = true;
 
@@ -389,7 +389,7 @@ export function PreviewModal({
                 <div>
                   <dt className="text-xs text-[var(--fg-muted)]">Lokasi</dt>
                   <dd className="mt-0.5 break-all font-mono text-xs text-[var(--fg)]">
-                    /{entry.rel_path}
+                    {entry.rel_path ? `/${entry.rel_path}` : `/${entry.name}`}
                   </dd>
                 </div>
                 {entry.mime_type && (

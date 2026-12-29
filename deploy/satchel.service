@@ -1,0 +1,31 @@
+[Unit]
+Description=satchel self-hosted file sharing service
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=satchel
+Group=satchel
+EnvironmentFile=/etc/satchel.env
+ExecStart=/usr/local/bin/satchel
+WorkingDirectory=/mnt/storage/satchel
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=20
+UMask=0077
+
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+ReadWritePaths=/mnt/storage/satchel
+
+[Install]
+WantedBy=multi-user.target
