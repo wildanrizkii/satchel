@@ -92,6 +92,10 @@ func TestCleanRelPathRejectsTraversal(t *testing.T) {
 		"docs/a\x00b.txt",
 		"C:/Windows",
 		"c:secret",
+		"./C:/Windows",
+		"./c:secret",
+		"a/C:/b",
+		"notes.txt:stream",
 		"/etc/passwd",
 		"/",
 		"..",
@@ -121,7 +125,7 @@ func TestCleanRelPathRejectsTraversal(t *testing.T) {
 		}
 	}
 
-	for _, badName := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b", "a\tb"} {
+	for _, badName := range []string{"", ".", "..", "a/b", `a\b`, "a\x00b", "a\tb", "notes.txt:stream", "C:"} {
 		if err := ValidateEntryName(badName); !errors.Is(err, ErrInvalidPath) {
 			t.Errorf("ValidateEntryName(%q) = %v, want ErrInvalidPath", badName, err)
 		}
@@ -198,6 +202,76 @@ func TestMoveRejectsIntoSelfOrDescendant(t *testing.T) {
 	}
 	if _, _, err := m.Copy(ctx, ownerID, "docs", "docs/sub"); !errors.Is(err, ErrMoveIntoSelf) {
 		t.Fatalf("Copy docs -> docs/sub = %v, want ErrMoveIntoSelf", err)
+	}
+
+	// Verify case-variant self/descendant paths are caught on case-insensitive filesystems.
+	root, _, err := m.OpenUserRoot(ownerID)
+	if err != nil {
+		t.Fatalf("OpenUserRoot: %v", err)
+	}
+	upperInfo, upperErr := root.Lstat("Docs")
+	lowerInfo, lowerErr := root.Lstat("docs")
+	_ = root.Close()
+	if upperErr == nil && lowerErr == nil && os.SameFile(upperInfo, lowerInfo) {
+		if _, err := m.Move(ctx, ownerID, "Docs", "docs"); !errors.Is(err, ErrMoveIntoSelf) {
+			t.Fatalf("Move Docs -> docs = %v, want ErrMoveIntoSelf", err)
+		}
+		if _, err := m.Move(ctx, ownerID, "Docs", "docs/sub"); !errors.Is(err, ErrMoveIntoSelf) {
+			t.Fatalf("Move Docs -> docs/sub = %v, want ErrMoveIntoSelf", err)
+		}
+		if _, _, err := m.Copy(ctx, ownerID, "Docs", "docs"); !errors.Is(err, ErrMoveIntoSelf) {
+			t.Fatalf("Copy Docs -> docs = %v, want ErrMoveIntoSelf", err)
+		}
+		if _, _, err := m.Copy(ctx, ownerID, "Docs", "docs/sub"); !errors.Is(err, ErrMoveIntoSelf) {
+			t.Fatalf("Copy Docs -> docs/sub = %v, want ErrMoveIntoSelf", err)
+		}
+	}
+}
+
+func TestRenameHardlinkReturnsConflict(t *testing.T) {
+	m, _, _, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	writeUserFile(t, m, ownerID, "orig.txt", []byte("data"))
+	root, userDir, err := m.OpenUserRoot(ownerID)
+	if err != nil {
+		t.Fatalf("OpenUserRoot: %v", err)
+	}
+	_ = root.Close()
+	if err := os.Link(filepath.Join(userDir, "orig.txt"), filepath.Join(userDir, "link.txt")); err != nil {
+		t.Skipf("hardlinks unavailable: %v", err)
+	}
+	if _, err := m.Rename(ctx, ownerID, "orig.txt", "link.txt"); !errors.Is(err, ErrConflict) {
+		t.Fatalf("Rename onto hardlink = %v, want ErrConflict", err)
+	}
+}
+
+func TestCopyTreeInRootDoesNotRemoveExistingWinnerOnConflict(t *testing.T) {
+	m, _, _, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	writeUserFile(t, m, ownerID, "src.txt", []byte("new"))
+	writeUserFile(t, m, ownerID, "dst.txt", []byte("winner"))
+
+	root, _, err := m.OpenUserRoot(ownerID)
+	if err != nil {
+		t.Fatalf("OpenUserRoot: %v", err)
+	}
+	defer root.Close()
+
+	srcInfo, err := root.Lstat("src.txt")
+	if err != nil {
+		t.Fatalf("Lstat src.txt: %v", err)
+	}
+	_, created, err := copyTreeInRoot(ctx, root, "src.txt", "dst.txt", srcInfo)
+	if !errors.Is(err, ErrConflict) {
+		t.Fatalf("copyTreeInRoot conflict err = %v, want ErrConflict", err)
+	}
+	if created {
+		t.Fatalf("copyTreeInRoot conflict returned created=true, want false")
+	}
+	if got := string(readUserFile(t, m, ownerID, "dst.txt")); got != "winner" {
+		t.Fatalf("existing winner modified: %q", got)
 	}
 }
 
@@ -501,5 +575,46 @@ func TestStreamZipIncludesNestedFiles(t *testing.T) {
 	buf.Reset()
 	if err := m.StreamZip(ctx, ownerID, []string{"../secret"}, &buf); !errors.Is(err, ErrInvalidPath) {
 		t.Fatalf("StreamZip traversal = %v, want ErrInvalidPath", err)
+	}
+
+	// Aborting mid-stream must not finalize a readable central directory.
+	buf.Reset()
+	if err := m.StreamZip(ctx, ownerID, []string{"top.txt", "missing.txt"}, &buf); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("StreamZip missing = %v, want ErrNotFound", err)
+	}
+	if _, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len())); err == nil {
+		t.Fatal("expected aborted StreamZip output not to be a valid ZIP archive")
+	}
+}
+
+func TestRestoreTrashRejectsSymlinkBlob(t *testing.T) {
+	m, database, dataDir, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	outside := filepath.Join(dataDir, "outside.txt")
+	if err := os.WriteFile(outside, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+
+	trashID := "symlink-trash-id"
+	now := time.Now().UTC().Format(time.RFC3339)
+	purge := time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339)
+	if _, err := database.Exec(
+		`INSERT INTO trash_items (id, owner_id, original_rel_path, original_name, kind, size_bytes, deleted_by_user_id, deleted_at, purge_after)
+		 VALUES (?, ?, 'escape.txt', 'escape.txt', 'file', 6, ?, ?, ?)`,
+		trashID, ownerID, ownerID, now, purge,
+	); err != nil {
+		t.Fatalf("insert trash row: %v", err)
+	}
+	trashPath := filepath.Join(dataDir, "trash", trashID)
+	if err := os.Symlink(outside, trashPath); err != nil {
+		if runtime.GOOS == "windows" && (errors.Is(err, syscall.EPERM) || strings.Contains(strings.ToLower(err.Error()), "privilege")) {
+			t.Skipf("symlinks require extra privilege on Windows: %v", err)
+		}
+		t.Fatalf("create trash symlink: %v", err)
+	}
+
+	if _, _, err := m.RestoreTrash(ctx, ownerID, trashID); !errors.Is(err, ErrInvalidPath) {
+		t.Fatalf("RestoreTrash symlink = %v, want ErrInvalidPath", err)
 	}
 }

@@ -217,8 +217,8 @@ func (m *Manager) Rename(ctx context.Context, ownerID, relPath, newName string) 
 		return newRel, nil
 	}
 	if dstInfo, err := root.Lstat(toOSPath(newRel)); err == nil {
-		// Allow case-only renames on case-insensitive filesystems.
-		if !os.SameFile(srcInfo, dstInfo) {
+		// Allow case-only renames on case-insensitive filesystems, not hardlinks.
+		if !os.SameFile(srcInfo, dstInfo) || !strings.EqualFold(baseOfRel(rel), newName) {
 			return "", ErrConflict
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -263,8 +263,14 @@ func (m *Manager) Move(ctx context.Context, ownerID, srcRel, destDirRel string) 
 	if !destInfo.IsDir() {
 		return "", fmt.Errorf("%w: destination is not a directory", ErrInvalidPath)
 	}
-	if srcInfo.IsDir() && (destDir == src || strings.HasPrefix(destDir, src+"/")) {
-		return "", ErrMoveIntoSelf
+	if srcInfo.IsDir() {
+		intoSelf, err := isSameOrDescendant(root, src, srcInfo, destDir)
+		if err != nil {
+			return "", err
+		}
+		if intoSelf {
+			return "", ErrMoveIntoSelf
+		}
 	}
 
 	dstRel := joinRel(destDir, baseOfRel(src))
@@ -315,8 +321,14 @@ func (m *Manager) Copy(ctx context.Context, ownerID, srcRel, destDirRel string) 
 	if !destInfo.IsDir() {
 		return "", 0, fmt.Errorf("%w: destination is not a directory", ErrInvalidPath)
 	}
-	if srcInfo.IsDir() && (destDir == src || strings.HasPrefix(destDir, src+"/")) {
-		return "", 0, ErrMoveIntoSelf
+	if srcInfo.IsDir() {
+		intoSelf, err := isSameOrDescendant(root, src, srcInfo, destDir)
+		if err != nil {
+			return "", 0, err
+		}
+		if intoSelf {
+			return "", 0, ErrMoveIntoSelf
+		}
 	}
 
 	name, err := m.ResolveUniqueName(root, destDir, baseOfRel(src))
@@ -324,25 +336,49 @@ func (m *Manager) Copy(ctx context.Context, ownerID, srcRel, destDirRel string) 
 		return "", 0, err
 	}
 	dstRel := joinRel(destDir, name)
-	bytesAdded, err := copyTreeInRoot(ctx, root, src, dstRel, srcInfo)
+	bytesAdded, created, err := copyTreeInRoot(ctx, root, src, dstRel, srcInfo)
 	if err != nil {
-		_ = rootRemoveAll(root, dstRel)
+		if created {
+			_ = rootRemoveAll(root, dstRel)
+		}
 		return "", 0, err
 	}
 	return dstRel, bytesAdded, nil
 }
 
-func copyTreeInRoot(ctx context.Context, root *os.Root, srcRel, dstRel string, srcInfo fs.FileInfo) (int64, error) {
+func isSameOrDescendant(root *os.Root, srcRel string, srcInfo fs.FileInfo, destDirRel string) (bool, error) {
+	if destDirRel == "" {
+		return false, nil
+	}
+	if destDirRel == srcRel || strings.HasPrefix(destDirRel, srcRel+"/") {
+		return true, nil
+	}
+	parts := strings.Split(destDirRel, "/")
+	cur := ""
+	for _, seg := range parts {
+		cur = joinRel(cur, seg)
+		info, err := root.Lstat(toOSPath(cur))
+		if err != nil {
+			return false, mapRootErr(err)
+		}
+		if os.SameFile(srcInfo, info) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func copyTreeInRoot(ctx context.Context, root *os.Root, srcRel, dstRel string, srcInfo fs.FileInfo) (int64, bool, error) {
 	if err := ctx.Err(); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if srcInfo.IsDir() {
 		if err := root.Mkdir(toOSPath(dstRel), 0o750); err != nil {
-			return 0, mapRootErr(err)
+			return 0, false, mapRootErr(err)
 		}
 		entries, err := readDirEntries(root, srcRel)
 		if err != nil {
-			return 0, err
+			return 0, true, err
 		}
 		var total int64
 		for _, entry := range entries {
@@ -352,39 +388,39 @@ func copyTreeInRoot(ctx context.Context, root *os.Root, srcRel, dstRel string, s
 			}
 			info, err := entry.Info()
 			if err != nil {
-				return 0, mapRootErr(err)
+				return 0, true, mapRootErr(err)
 			}
-			n, err := copyTreeInRoot(ctx, root, joinRel(srcRel, entry.Name()), joinRel(dstRel, entry.Name()), info)
+			n, _, err := copyTreeInRoot(ctx, root, joinRel(srcRel, entry.Name()), joinRel(dstRel, entry.Name()), info)
 			if err != nil {
-				return 0, err
+				return 0, true, err
 			}
 			total += n
 		}
-		return total, nil
+		return total, true, nil
 	}
 
 	if !srcInfo.Mode().IsRegular() {
-		return 0, nil
+		return 0, false, nil
 	}
 	in, err := root.Open(toOSPath(srcRel))
 	if err != nil {
-		return 0, mapRootErr(err)
+		return 0, false, mapRootErr(err)
 	}
 	defer in.Close()
 
 	out, err := root.OpenFile(toOSPath(dstRel), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
-		return 0, mapRootErr(err)
+		return 0, false, mapRootErr(err)
 	}
 	n, copyErr := io.Copy(out, in)
 	closeErr := out.Close()
 	if copyErr != nil {
-		return 0, copyErr
+		return 0, true, copyErr
 	}
 	if closeErr != nil {
-		return 0, closeErr
+		return 0, true, closeErr
 	}
-	return n, nil
+	return n, true, nil
 }
 
 func (m *Manager) ResolveUniqueName(root *os.Root, dirRel, filename string) (string, error) {

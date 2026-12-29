@@ -140,34 +140,28 @@ func (m *Manager) StreamZip(ctx context.Context, ownerID string, relPaths []stri
 
 	for _, rawPath := range relPaths {
 		if err := ctx.Err(); err != nil {
-			_ = zw.Close()
 			return err
 		}
 		rel, err := CleanRelPath(rawPath)
 		if err != nil {
-			_ = zw.Close()
 			return err
 		}
 		info, err := lstatNoSymlink(root, rel)
 		if err != nil {
-			_ = zw.Close()
 			return err
 		}
 		if info.IsDir() {
 			if err := zipDir(ctx, root, zw, rel, seen); err != nil {
-				_ = zw.Close()
 				return err
 			}
 			continue
 		}
 		if info.Mode().IsRegular() {
 			if err := zipFile(ctx, root, zw, rel, seen); err != nil {
-				_ = zw.Close()
 				return err
 			}
 			continue
 		}
-		_ = zw.Close()
 		return fmt.Errorf("%w: unsupported entry type", ErrInvalidPath)
 	}
 	return zw.Close()

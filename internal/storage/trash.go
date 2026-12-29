@@ -99,6 +99,12 @@ func (m *Manager) MoveToTrash(ctx context.Context, ownerID, relPath, deletedByUs
 	if err := os.MkdirAll(m.trashDir(), 0o750); err != nil {
 		return TrashItem{}, 0, fmt.Errorf("create trash dir: %w", err)
 	}
+	if err := assertRealDir(userDir); err != nil {
+		return TrashItem{}, 0, err
+	}
+	if err := assertRealDir(m.trashDir()); err != nil {
+		return TrashItem{}, 0, err
+	}
 	trashID, err := randomHex(16)
 	if err != nil {
 		return TrashItem{}, 0, err
@@ -182,11 +188,15 @@ func (m *Manager) RestoreTrash(ctx context.Context, ownerID, trashID string) (st
 	}
 
 	trashPath := filepath.Join(m.trashDir(), trashID)
-	if _, err := os.Lstat(trashPath); err != nil {
+	trashInfo, err := os.Lstat(trashPath)
+	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", 0, ErrNotFound
 		}
 		return "", 0, fmt.Errorf("stat trash blob: %w", err)
+	}
+	if trashInfo.Mode()&os.ModeSymlink != 0 {
+		return "", 0, fmt.Errorf("%w: trash blob is a symlink", ErrInvalidPath)
 	}
 
 	root, userDir, err := m.OpenUserRoot(ownerID)
@@ -207,6 +217,12 @@ func (m *Manager) RestoreTrash(ctx context.Context, ownerID, trashID string) (st
 	if err := ensureNoSymlinkAncestors(root, destRel); err != nil {
 		return "", 0, err
 	}
+	if err := assertRealDir(m.trashDir()); err != nil {
+		return "", 0, err
+	}
+	if err := assertRealDir(userDir); err != nil {
+		return "", 0, err
+	}
 	destAbs := filepath.Join(userDir, filepath.FromSlash(destRel))
 	if err := movePath(trashPath, destAbs); err != nil {
 		return "", 0, fmt.Errorf("restore trash blob: %w", err)
@@ -218,7 +234,8 @@ func (m *Manager) RestoreTrash(ctx context.Context, ownerID, trashID string) (st
 		return "", 0, fmt.Errorf("delete trash record: %w", err)
 	}
 	if affected, _ := res.RowsAffected(); affected == 0 {
-		_ = movePath(destAbs, trashPath)
+		// Another request already deleted the trash row; remove the restored copy instead of writing back to trashPath.
+		_ = rootRemoveAll(root, destRel)
 		return "", 0, ErrNotFound
 	}
 	return destRel, sizeBytes, nil

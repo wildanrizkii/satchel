@@ -56,6 +56,9 @@ func CleanRelPath(p string) (string, error) {
 		if seg == ".." {
 			return "", fmt.Errorf("%w: parent traversal not allowed", ErrInvalidPath)
 		}
+		if hasDrivePrefix(seg) {
+			return "", fmt.Errorf("%w: drive prefix not allowed", ErrInvalidPath)
+		}
 		if err := ValidateEntryName(seg); err != nil {
 			return "", err
 		}
@@ -68,8 +71,8 @@ func ValidateEntryName(name string) error {
 	if name == "" || name == "." || name == ".." {
 		return fmt.Errorf("%w: invalid entry name", ErrInvalidPath)
 	}
-	if strings.ContainsAny(name, `/\`) {
-		return fmt.Errorf("%w: entry name cannot contain path separators", ErrInvalidPath)
+	if strings.ContainsAny(name, `/\:`) {
+		return fmt.Errorf("%w: entry name cannot contain path separators or colons", ErrInvalidPath)
 	}
 	for _, r := range name {
 		if r < 0x20 || r == 0x7f {
@@ -81,9 +84,6 @@ func ValidateEntryName(name string) error {
 
 func (m *Manager) UserDir(ownerID string) (string, error) {
 	if err := ValidateEntryName(ownerID); err != nil {
-		return "", fmt.Errorf("%w: invalid owner id", ErrInvalidPath)
-	}
-	if strings.ContainsRune(ownerID, ':') {
 		return "", fmt.Errorf("%w: invalid owner id", ErrInvalidPath)
 	}
 	return filepath.Join(m.dataDir, "files", "users", ownerID), nil
@@ -107,6 +107,17 @@ func (m *Manager) OpenUserRoot(ownerID string) (*os.Root, string, error) {
 		return nil, "", fmt.Errorf("open user root: %w", err)
 	}
 	return root, dir, nil
+}
+
+func assertRealDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return mapRootErr(err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: path is not a real directory", ErrInvalidPath)
+	}
+	return nil
 }
 
 func ensureRealDir(dir string) error {
@@ -304,12 +315,8 @@ func rootRename(root *os.Root, userDir, oldRel, newRel string) error {
 	if err := ensureNoSymlinkAncestors(root, newRel); err != nil {
 		return err
 	}
-	rootInfo, err := os.Lstat(userDir)
-	if err != nil {
+	if err := assertRealDir(userDir); err != nil {
 		return err
-	}
-	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
-		return fmt.Errorf("%w: user root is not a real directory", ErrInvalidPath)
 	}
 	oldAbs := filepath.Join(userDir, filepath.FromSlash(oldRel))
 	newAbs := filepath.Join(userDir, filepath.FromSlash(newRel))
