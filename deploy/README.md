@@ -130,7 +130,8 @@ Data `satchel` berada seluruhnya di dalam `SATCHEL_DATA_DIR` (database SQLite + 
 1. **Snapshot SQLite konsisten** (tidak perlu menghentikan layanan):
 
    ```bash
-   sudo -u satchel sqlite3 /mnt/storage/satchel/satchel.db ".backup '/var/backups/satchel.db'"
+   sudo install -d -o satchel -g satchel -m 0750 /var/backups/satchel
+   sudo -u satchel sqlite3 /mnt/storage/satchel/satchel.db ".backup '/var/backups/satchel/satchel.db'"
    ```
 
 2. **Salin file pengguna**:
