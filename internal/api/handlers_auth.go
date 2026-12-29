@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"strings"
 
 	"satchel/internal/auth"
 )
@@ -32,7 +33,8 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ip := s.clientIP(r)
-	if !s.loginRL.Allow(ip) {
+	loginKey := ip + ":" + strings.ToLower(strings.TrimSpace(body.Username))
+	if !s.loginRL.Allow(loginKey) || !s.loginIPRL.Allow(ip) {
 		s.logAudit(r.Context(), "", "", "auth.login", "fail", ip, "", "rate limited")
 		writeError(w, http.StatusTooManyRequests, "too many login attempts")
 		return
@@ -41,7 +43,8 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	user, err := s.users.Authenticate(r.Context(), body.Username, body.Password)
 	if err != nil {
 		if errors.Is(err, auth.ErrInvalidCredentials) {
-			s.loginRL.RecordFailure(ip)
+			s.loginRL.RecordFailure(loginKey)
+			s.loginIPRL.RecordFailure(ip)
 			s.logAudit(r.Context(), "", "", "auth.login", "fail", ip, "", "invalid credentials")
 			writeError(w, http.StatusUnauthorized, "invalid username or password")
 			return
@@ -58,7 +61,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.loginRL.Reset(ip)
+	s.loginRL.Reset(loginKey)
 	s.sessions.SetCookie(w, r, rawToken, exp)
 	s.logAudit(r.Context(), user.ID, "", "auth.login", "ok", ip, "", user.Username)
 

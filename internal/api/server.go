@@ -51,9 +51,11 @@ type server struct {
 	audit    *audit.Logger
 	users    *auth.UserStore
 	sessions *auth.SessionStore
-	loginRL  *auth.RateLimiter
-	shareRL  *auth.RateLimiter
-	uploadRL *auth.RateLimiter
+	loginRL   *auth.RateLimiter
+	loginIPRL *auth.RateLimiter
+	shareRL   *auth.RateLimiter
+	shareIPRL *auth.RateLimiter
+	uploadRL  *auth.RateLimiter
 	storage  *storage.Manager
 	shares   *shares.Service
 	staticFS fs.FS
@@ -79,9 +81,11 @@ func NewHandler(d Deps) http.Handler {
 		audit:    d.Audit,
 		users:    d.Users,
 		sessions: d.Sessions,
-		loginRL:  loginRL,
-		shareRL:  shareRL,
-		uploadRL: uploadRL,
+		loginRL:   loginRL,
+		loginIPRL: auth.NewRateLimiter(100, 15*time.Minute),
+		shareRL:   shareRL,
+		shareIPRL: auth.NewRateLimiter(100, 15*time.Minute),
+		uploadRL:  uploadRL,
 		storage:  d.Storage,
 		shares:   d.Shares,
 		staticFS: d.StaticFS,
@@ -299,13 +303,16 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 	return true
 }
 
+const streamingDeadline = 5 * time.Minute
+
 func extendDeadlines(w http.ResponseWriter, read, write bool) {
 	rc := http.NewResponseController(w)
+	deadline := time.Now().Add(streamingDeadline)
 	if read {
-		_ = rc.SetReadDeadline(time.Time{})
+		_ = rc.SetReadDeadline(deadline)
 	}
 	if write {
-		_ = rc.SetWriteDeadline(time.Time{})
+		_ = rc.SetWriteDeadline(deadline)
 	}
 }
 

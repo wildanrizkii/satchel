@@ -493,15 +493,10 @@ func (s *server) handleUploadsInit(w http.ResponseWriter, r *http.Request) {
 		DestRelPath    string `json:"dest_rel_path"`
 		Filename       string `json:"filename"`
 		TotalSize      int64  `json:"total_size"`
-		ChunkSize      int64  `json:"chunk_size"`
 		ExpectedSHA256 string `json:"expected_sha256"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
-	}
-	chunkSize := body.ChunkSize
-	if chunkSize <= 0 {
-		chunkSize = s.chunkSize()
 	}
 
 	sess, err := s.storage.InitUpload(r.Context(), storage.UploadInitRequest{
@@ -509,7 +504,7 @@ func (s *server) handleUploadsInit(w http.ResponseWriter, r *http.Request) {
 		DestRelPath:     body.DestRelPath,
 		Filename:        body.Filename,
 		TotalSize:       body.TotalSize,
-		ChunkSize:       chunkSize,
+		ChunkSize:       s.chunkSize(),
 		ExpectedSHA256:  body.ExpectedSHA256,
 		CreatedByUserID: u.ID,
 		QuotaLimit:      u.QuotaBytes,

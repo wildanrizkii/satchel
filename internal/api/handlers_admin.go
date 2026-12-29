@@ -82,6 +82,16 @@ func (s *server) handleAdminUsersUpdate(w http.ResponseWriter, r *http.Request) 
 	if !decodeJSON(w, r, &body) {
 		return
 	}
+	if id == admin.ID {
+		if body.Disabled != nil && *body.Disabled {
+			writeError(w, http.StatusBadRequest, "cannot disable your own account")
+			return
+		}
+		if body.Role != nil && *body.Role != "admin" {
+			writeError(w, http.StatusBadRequest, "cannot demote your own account")
+			return
+		}
+	}
 	updated, err := s.users.UpdateUser(r.Context(), id, auth.UserPatch{
 		DisplayName: body.DisplayName,
 		Role:        body.Role,

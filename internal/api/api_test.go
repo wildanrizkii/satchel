@@ -42,7 +42,7 @@ type testEnv struct {
 	handler  http.Handler
 }
 
-func newTestEnv(t *testing.T, mutateCfg func(*config.Config)) *testEnv {
+func newTestEnvWithLimiters(t *testing.T, mutateCfg func(*config.Config), loginRL, shareRL *auth.RateLimiter) *testEnv {
 	t.Helper()
 	dataDir := t.TempDir()
 	cfg := config.Config{
@@ -72,8 +72,15 @@ func newTestEnv(t *testing.T, mutateCfg func(*config.Config)) *testEnv {
 	shareSvc := shares.NewService(database, store, userStore, cfg.ShareMaxUploadBytes, cfg.ShareMaxFileBytes)
 
 	staticFS := fstest.MapFS{
-		"index.html":       {Data: []byte("<!doctype html><html><body>satchel</body></html>")},
-		"assets/app-1.js":  {Data: []byte("console.log('satchel')")},
+		"index.html":      {Data: []byte("<!doctype html><html><body>satchel</body></html>")},
+		"assets/app-1.js": {Data: []byte("console.log('satchel')")},
+	}
+
+	if loginRL == nil {
+		loginRL = auth.NewRateLimiter(10, 15*time.Minute)
+	}
+	if shareRL == nil {
+		shareRL = auth.NewRateLimiter(10, 15*time.Minute)
 	}
 
 	h := api.NewHandler(api.Deps{
@@ -82,8 +89,8 @@ func newTestEnv(t *testing.T, mutateCfg func(*config.Config)) *testEnv {
 		Audit:    auditor,
 		Users:    userStore,
 		Sessions: sessionStore,
-		LoginRL:  auth.NewRateLimiter(10, 15*time.Minute),
-		ShareRL:  auth.NewRateLimiter(10, 15*time.Minute),
+		LoginRL:  loginRL,
+		ShareRL:  shareRL,
 		UploadRL: auth.NewRateLimiter(100, time.Minute),
 		Storage:  store,
 		Shares:   shareSvc,
@@ -101,6 +108,10 @@ func newTestEnv(t *testing.T, mutateCfg func(*config.Config)) *testEnv {
 		shares:   shareSvc,
 		handler:  h,
 	}
+}
+
+func newTestEnv(t *testing.T, mutateCfg func(*config.Config)) *testEnv {
+	return newTestEnvWithLimiters(t, mutateCfg, nil, nil)
 }
 
 func (e *testEnv) createUser(username, displayName, role, password string, quota *int64) auth.User {
@@ -171,7 +182,6 @@ func (e *testEnv) uploadChunked(targetBase, destRel, filename string, data []byt
 		"dest_rel_path": destRel,
 		"filename":      filename,
 		"total_size":    len(data),
-		"chunk_size":    4096,
 	}, cookies, nil)
 	if initRec.Code != http.StatusCreated {
 		return initRec.Code, initRec.Body.Bytes()
@@ -364,12 +374,31 @@ func TestRangePreviewDoesNotConsumeMaxDownloads(t *testing.T) {
 		}
 	}
 
-	// Continuation Range request (N > 0) on /download must not consume max_downloads.
-	contRec := env.doJSON(http.MethodGet, base+"/download", nil, nil, map[string]string{
-		"Range": "bytes=5-10",
+	// Continuation Range request (N > 0) before any full download must be rejected (410).
+	prematureCont := env.doJSON(http.MethodGet, base+"/download", nil, nil, map[string]string{
+		"Range": "bytes=1-",
 	})
-	if contRec.Code != http.StatusPartialContent {
-		t.Fatalf("download continuation status = %d, want 206", contRec.Code)
+	if prematureCont.Code != http.StatusGone {
+		t.Fatalf("download continuation before first download = %d, want 410 (%s)", prematureCont.Code, prematureCont.Body.String())
+	}
+
+	// Share with max_downloads=0 must also reject Range continuation with 410.
+	zeroDL := 0
+	zeroShare, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID:       owner.ID,
+		TargetRelPath: "media/clip.mp4",
+		Mode:          shares.ModeToken,
+		Permission:    shares.PermViewer,
+		MaxDownloads:  &zeroDL,
+	})
+	if err != nil {
+		t.Fatalf("create zero max_downloads share: %v", err)
+	}
+	zeroCont := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+zeroShare.Token+"/download", nil, nil, map[string]string{
+		"Range": "bytes=1-",
+	})
+	if zeroCont.Code != http.StatusGone {
+		t.Fatalf("max_downloads=0 continuation = %d, want 410 (%s)", zeroCont.Code, zeroCont.Body.String())
 	}
 
 	// First full download succeeds.
@@ -379,6 +408,17 @@ func TestRangePreviewDoesNotConsumeMaxDownloads(t *testing.T) {
 	}
 	if !bytes.Equal(dl1.Body.Bytes(), payload) {
 		t.Fatalf("first download body mismatch")
+	}
+
+	// Continuation Range request (N > 0) after initial full download is allowed.
+	contRec := env.doJSON(http.MethodGet, base+"/download", nil, nil, map[string]string{
+		"Range": "bytes=5-10",
+	})
+	if contRec.Code != http.StatusPartialContent {
+		t.Fatalf("download continuation after full download = %d, want 206 (%s)", contRec.Code, contRec.Body.String())
+	}
+	if contRec.Body.String() != "56789a" {
+		t.Fatalf("download continuation body = %q, want 56789a", contRec.Body.String())
 	}
 
 	// Second full download is rejected.
@@ -573,7 +613,7 @@ func TestUsersShareAndDirectoryAutocomplete(t *testing.T) {
 
 func TestAdminEndpointsRequireAdminRole(t *testing.T) {
 	env := newTestEnv(t, nil)
-	_ = env.createUser("admin", "Admin", "admin", "admin-pass-1", nil)
+	admin := env.createUser("admin", "Admin", "admin", "admin-pass-1", nil)
 	_ = env.createUser("user", "User", "user", "user-pass-1", nil)
 
 	userCookies := env.login("user", "user-pass-1")
@@ -625,6 +665,20 @@ func TestAdminEndpointsRequireAdminRole(t *testing.T) {
 	}, adminCookies, nil)
 	if partial.Code != http.StatusOK || !strings.Contains(partial.Body.String(), `"default_quota_bytes":-1`) {
 		t.Fatalf("partial settings update = %d %s", partial.Code, partial.Body.String())
+	}
+
+	// Admin cannot disable or demote their own account.
+	disableSelf := env.doJSON(http.MethodPatch, "http://satchel.local/api/admin/users/"+admin.ID, map[string]any{
+		"disabled": true,
+	}, adminCookies, nil)
+	if disableSelf.Code != http.StatusBadRequest {
+		t.Errorf("admin self-disable = %d, want 400", disableSelf.Code)
+	}
+	demoteSelf := env.doJSON(http.MethodPatch, "http://satchel.local/api/admin/users/"+admin.ID, map[string]any{
+		"role": "user",
+	}, adminCookies, nil)
+	if demoteSelf.Code != http.StatusBadRequest {
+		t.Errorf("admin self-demote = %d, want 400", demoteSelf.Code)
 	}
 }
 
@@ -743,5 +797,126 @@ func TestDownloadZipEndpoint(t *testing.T) {
 	}
 	if !names["a.txt"] || !names["sub/b.txt"] {
 		t.Fatalf("unexpected zip contents: %v", names)
+	}
+}
+
+func TestRateLimitIsolatedPerAccountAndShare(t *testing.T) {
+	env := newTestEnvWithLimiters(
+		t,
+		nil,
+		auth.NewRateLimiter(2, 15*time.Minute),
+		auth.NewRateLimiter(2, 15*time.Minute),
+	)
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+	_ = env.createUser("admin", "Admin", "admin", "admin-pass-1", nil)
+	env.writeUserFile(alice.ID, "a.txt", []byte("a"))
+	env.writeUserFile(alice.ID, "b.txt", []byte("b"))
+
+	// Two failed attempts lock out admin; logging in as alice must not reset admin's counter.
+	for i := 0; i < 2; i++ {
+		rec := env.doJSON(http.MethodPost, "http://satchel.local/api/auth/login", map[string]string{
+			"username": "admin", "password": "wrong",
+		}, nil, nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("admin wrong attempt %d = %d, want 401", i, rec.Code)
+		}
+	}
+	if rec := env.doJSON(http.MethodPost, "http://satchel.local/api/auth/login", map[string]string{
+		"username": "admin", "password": "admin-pass-1",
+	}, nil, nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("admin locked status = %d, want 429", rec.Code)
+	}
+	_ = env.login("alice", "alice-pass-1")
+	if rec := env.doJSON(http.MethodPost, "http://satchel.local/api/auth/login", map[string]string{
+		"username": "admin", "password": "admin-pass-1",
+	}, nil, nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("admin after alice login = %d, want 429", rec.Code)
+	}
+
+	// Two failed unlocks lock out share B; unlocking share A must not reset share B's counter.
+	shA, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "a.txt", Mode: shares.ModeToken, Permission: shares.PermViewer, Passcode: "pass-a",
+	})
+	if err != nil {
+		t.Fatalf("create share A: %v", err)
+	}
+	shB, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "b.txt", Mode: shares.ModeToken, Permission: shares.PermViewer, Passcode: "pass-b",
+	})
+	if err != nil {
+		t.Fatalf("create share B: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		rec := env.doJSON(http.MethodPost, "http://satchel.local/api/s/"+shB.Token+"/unlock", map[string]string{
+			"passcode": "wrong",
+		}, nil, nil)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("share B wrong attempt %d = %d, want 401", i, rec.Code)
+		}
+	}
+	if rec := env.doJSON(http.MethodPost, "http://satchel.local/api/s/"+shA.Token+"/unlock", map[string]string{
+		"passcode": "pass-a",
+	}, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("share A unlock = %d, want 200", rec.Code)
+	}
+	if rec := env.doJSON(http.MethodPost, "http://satchel.local/api/s/"+shB.Token+"/unlock", map[string]string{
+		"passcode": "pass-b",
+	}, nil, nil); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("share B after share A unlock = %d, want 429", rec.Code)
+	}
+}
+
+func TestUploadIgnoresClientChunkSizeAndSubdirZipName(t *testing.T) {
+	env := newTestEnv(t, nil)
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+	env.writeUserFile(alice.ID, "shared/nested/file.txt", []byte("nested data"))
+	cookies := env.login("alice", "alice-pass-1")
+
+	rec := env.doJSON(http.MethodPost, "http://satchel.local/api/uploads", map[string]any{
+		"dest_rel_path": "",
+		"filename":      "big.bin",
+		"total_size":    1024,
+		"chunk_size":    1,
+	}, cookies, nil)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("user upload init = %d %s", rec.Code, rec.Body.String())
+	}
+	var userSess struct {
+		ChunkSize int64 `json:"chunk_size"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &userSess)
+	if userSess.ChunkSize != env.cfg.ChunkBytes {
+		t.Fatalf("user upload chunk_size = %d, want server %d", userSess.ChunkSize, env.cfg.ChunkBytes)
+	}
+
+	sh, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "shared", Mode: shares.ModeToken, Permission: shares.PermEditor,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	sRec := env.doJSON(http.MethodPost, "http://satchel.local/api/s/"+sh.Token+"/uploads", map[string]any{
+		"dest_rel_path": "",
+		"filename":      "guest.bin",
+		"total_size":    1024,
+		"chunk_size":    1,
+	}, nil, nil)
+	if sRec.Code != http.StatusCreated {
+		t.Fatalf("share upload init = %d %s", sRec.Code, sRec.Body.String())
+	}
+	var shareSess struct {
+		ChunkSize int64 `json:"chunk_size"`
+	}
+	_ = json.Unmarshal(sRec.Body.Bytes(), &shareSess)
+	if shareSess.ChunkSize != env.cfg.ChunkBytes {
+		t.Fatalf("share upload chunk_size = %d, want server %d", shareSess.ChunkSize, env.cfg.ChunkBytes)
+	}
+
+	zipRec := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+sh.Token+"/download?path=nested", nil, nil, nil)
+	if zipRec.Code != http.StatusOK {
+		t.Fatalf("subdir zip = %d %s", zipRec.Code, zipRec.Body.String())
+	}
+	if disp := zipRec.Header().Get("Content-Disposition"); !strings.Contains(disp, "nested.zip") {
+		t.Fatalf("subdir zip Content-Disposition = %q, want nested.zip", disp)
 	}
 }

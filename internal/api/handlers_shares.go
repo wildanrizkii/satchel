@@ -286,7 +286,8 @@ func (s *server) handlePublicShareUnlock(w http.ResponseWriter, r *http.Request)
 	}
 
 	ip := s.clientIP(r)
-	if !s.shareRL.Allow(ip) {
+	shareKey := ip + ":" + token
+	if !s.shareRL.Allow(shareKey) || !s.shareIPRL.Allow(ip) {
 		writeError(w, http.StatusTooManyRequests, "too many passcode attempts")
 		return
 	}
@@ -294,14 +295,15 @@ func (s *server) handlePublicShareUnlock(w http.ResponseWriter, r *http.Request)
 	cookieVal, err := s.shares.VerifyPasscode(r.Context(), token, body.Passcode)
 	if err != nil {
 		if errors.Is(err, shares.ErrInvalidPasscode) {
-			s.shareRL.RecordFailure(ip)
+			s.shareRL.RecordFailure(shareKey)
+			s.shareIPRL.RecordFailure(ip)
 			s.logAudit(r.Context(), "", "", "share.unlock", "fail", ip, "", "invalid passcode")
 		}
 		writeShareErr(w, err)
 		return
 	}
 
-	s.shareRL.Reset(ip)
+	s.shareRL.Reset(shareKey)
 	exp := time.Now().UTC().Add(shareCookieTTL)
 	http.SetCookie(w, &http.Cookie{
 		Name:     shares.ShareCookieName(token),
@@ -409,7 +411,7 @@ func (s *server) handlePublicShareDownload(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		}
-		s.serveShareZip(w, r, sh, fullPaths)
+		s.serveShareZip(w, r, sh, fullPaths, targetBaseName(sh.TargetRelPath))
 		return
 	}
 
@@ -439,7 +441,7 @@ func (s *server) handlePublicShareDownload(w http.ResponseWriter, r *http.Reques
 				return
 			}
 		}
-		s.serveShareZip(w, r, sh, []string{access.SubRelPath})
+		s.serveShareZip(w, r, sh, []string{access.SubRelPath}, targetBaseName(access.SubRelPath))
 		return
 	}
 	if err != nil {
@@ -448,9 +450,14 @@ func (s *server) handlePublicShareDownload(w http.ResponseWriter, r *http.Reques
 	}
 	defer f.Close()
 
-	// Do not count Range continuation requests (bytes=N-... with N > 0) against max_downloads.
-	if r.Method != http.MethodHead && !isContinuationRange(r.Header.Get("Range")) {
-		if err := s.shares.IncrementDownload(r.Context(), sh.ID); err != nil {
+	// Allow Range continuation only after an initial full download when max_downloads is set.
+	if r.Method != http.MethodHead {
+		if isContinuationRange(r.Header.Get("Range")) {
+			if sh.MaxDownloads != nil && (*sh.MaxDownloads == 0 || sh.DownloadCount == 0) {
+				writeError(w, http.StatusGone, "download limit reached")
+				return
+			}
+		} else if err := s.shares.IncrementDownload(r.Context(), sh.ID); err != nil {
 			writeShareErr(w, err)
 			return
 		}
@@ -463,8 +470,11 @@ func (s *server) handlePublicShareDownload(w http.ResponseWriter, r *http.Reques
 	http.ServeContent(w, r, name, info.ModTime(), f)
 }
 
-func (s *server) serveShareZip(w http.ResponseWriter, r *http.Request, sh shares.Share, fullPaths []string) {
-	zipName := targetBaseName(sh.TargetRelPath)
+func (s *server) serveShareZip(w http.ResponseWriter, r *http.Request, sh shares.Share, fullPaths []string, baseName string) {
+	zipName := baseName
+	if zipName == "" {
+		zipName = targetBaseName(sh.TargetRelPath)
+	}
 	if zipName == "" {
 		zipName = "satchel-share"
 	}
@@ -794,7 +804,6 @@ func (s *server) handlePublicShareUploadInit(w http.ResponseWriter, r *http.Requ
 		DestRelPath    string `json:"dest_rel_path"`
 		Filename       string `json:"filename"`
 		TotalSize      int64  `json:"total_size"`
-		ChunkSize      int64  `json:"chunk_size"`
 		ExpectedSHA256 string `json:"expected_sha256"`
 	}
 	if !decodeJSON(w, r, &body) {
@@ -819,10 +828,6 @@ func (s *server) handlePublicShareUploadInit(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
-	chunkSize := body.ChunkSize
-	if chunkSize <= 0 {
-		chunkSize = s.chunkSize()
-	}
 
 	sess, err := s.storage.InitUpload(r.Context(), storage.UploadInitRequest{
 		OwnerID:             sh.OwnerID,
@@ -830,7 +835,7 @@ func (s *server) handlePublicShareUploadInit(w http.ResponseWriter, r *http.Requ
 		DestRelPath:         access.SubRelPath,
 		Filename:            body.Filename,
 		TotalSize:           body.TotalSize,
-		ChunkSize:           chunkSize,
+		ChunkSize:           s.chunkSize(),
 		ExpectedSHA256:      body.ExpectedSHA256,
 		CreatedByUserID:     userIDOrEmpty(user),
 		QuotaLimit:          owner.QuotaBytes,
