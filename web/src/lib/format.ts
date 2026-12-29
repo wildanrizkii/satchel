@@ -82,7 +82,9 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   textarea.style.pointerEvents = "none";
 
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  document.body.appendChild(textarea);
+  // Mount inside any active modal dialog so focus traps allow selection/copy.
+  const container = (previousFocus?.closest('[role="dialog"]') as HTMLElement | null) ?? document.body;
+  container.appendChild(textarea);
 
   try {
     textarea.focus();

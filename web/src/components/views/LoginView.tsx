@@ -97,7 +97,8 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 disabled={submitting}
-                placeholder="admin"
+                hasError={Boolean(error)}
+                placeholder="username"
               />
             </div>
 
@@ -113,6 +114,7 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   disabled={submitting}
+                  hasError={Boolean(error)}
                   className="pr-11"
                 />
                 <button

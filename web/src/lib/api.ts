@@ -170,6 +170,30 @@ export const api = {
   getFilesZipDownloadUrl(paths: string[]) {
     return `/api/files/download${buildQuery({ paths: paths.join(",") })}`;
   },
+  async downloadZipPost(paths: string[]): Promise<Blob> {
+    const res = await fetch("/api/files/download-zip", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ paths }),
+    });
+    if (res.ok) {
+      return res.blob();
+    }
+    let message = `Permintaan gagal (${res.status})`;
+    try {
+      const payload = (await res.json()) as { error?: unknown };
+      if (typeof payload?.error === "string" && payload.error.trim()) {
+        message = payload.error;
+      }
+    } catch {
+      // Keep status fallback when response is not JSON.
+    }
+    if (res.status === 401 && unauthorizedHandler) {
+      unauthorizedHandler();
+    }
+    throw new ApiError(res.status, message);
+  },
   getFilePreviewUrl(path: string, asText = false) {
     return `/api/files/preview${buildQuery({ path, as: asText ? "text" : undefined })}`;
   },

@@ -170,7 +170,7 @@ export async function uploadFileChunked(options: UploadFileOptions): Promise<Upl
     signal?.addEventListener("abort", forwardAbort, { once: true });
 
     const runWorker = async () => {
-      while (!firstError && !workerAbort.signal.aborted) {
+      while (firstError === null && !workerAbort.signal.aborted) {
         const idxPos = cursor;
         cursor += 1;
         if (idxPos >= pending.length) return;
@@ -202,8 +202,10 @@ export async function uploadFileChunked(options: UploadFileOptions): Promise<Upl
         }
 
         if (lastErr !== undefined) {
-          firstError = lastErr;
-          workerAbort.abort();
+          if (firstError === null) {
+            firstError = lastErr;
+            workerAbort.abort();
+          }
           return;
         }
 
@@ -362,6 +364,8 @@ export class UploadQueue {
   private async processTask(task: UploadTask) {
     const controller = new AbortController();
     this.controllers.set(task.id, controller);
+    const isCurrent = () => this.controllers.get(task.id) === controller;
+
     task.status = "initializing";
     task.error = undefined;
     this.emit();
@@ -372,6 +376,7 @@ export class UploadQueue {
         target: task.target,
         signal: controller.signal,
         onSession: (session) => {
+          if (!isCurrent()) return;
           task.sessionId = session.id;
           task.chunkSize = session.chunk_size > 0 ? session.chunk_size : DEFAULT_CHUNK_SIZE;
           task.totalChunks = session.total_chunks;
@@ -379,6 +384,7 @@ export class UploadQueue {
           this.emit();
         },
         onProgress: ({ loaded, total, completedChunks, totalChunks, chunkSize }) => {
+          if (!isCurrent()) return;
           task.chunkSize = chunkSize;
           task.uploadedBytes = loaded;
           task.totalBytes = total;
@@ -392,6 +398,7 @@ export class UploadQueue {
         },
       });
 
+      if (!isCurrent()) return;
       task.status = "done";
       task.uploadedBytes = task.totalBytes;
       task.progress = 100;
@@ -399,6 +406,7 @@ export class UploadQueue {
       this.emit();
       this.callbacks.onFileComplete?.({ ...task });
     } catch (err) {
+      if (!isCurrent()) return;
       if (isAbortError(err) || controller.signal.aborted) {
         task.status = "cancelled";
         this.emit();
@@ -410,7 +418,9 @@ export class UploadQueue {
       this.emit();
       this.callbacks.onFileError?.({ ...task }, message);
     } finally {
-      this.controllers.delete(task.id);
+      if (isCurrent()) {
+        this.controllers.delete(task.id);
+      }
     }
   }
 }

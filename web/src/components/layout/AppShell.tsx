@@ -112,6 +112,7 @@ export function AppShell({
   const userMenuBtnRef = useRef<HTMLButtonElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const drawerCloseBtnRef = useRef<HTMLButtonElement>(null);
+  const drawerPanelRef = useRef<HTMLElement>(null);
 
   const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || user.role === "admin");
   const hasNewActions = Boolean(onNewFolder || onUploadFiles);
@@ -125,6 +126,28 @@ export function AppShell({
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.key === "Escape") {
         setDrawerOpen(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const panel = drawerPanelRef.current;
+      if (!panel) return;
+      const focusable = Array.from(
+        panel.querySelectorAll<HTMLElement>(
+          'a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])',
+        ),
+      );
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+      if (event.shiftKey) {
+        if (!active || active === first || !panel.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !panel.contains(active)) {
+        event.preventDefault();
+        first.focus();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -319,12 +342,18 @@ export function AppShell({
     <div className="flex min-h-dvh w-full bg-[var(--bg)] text-[var(--fg)]">
       <a
         href="#main-content"
+        inert={drawerOpen}
+        aria-hidden={drawerOpen || undefined}
         className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[60] focus:rounded-lg focus:bg-[var(--accent)] focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-[var(--accent-fg)]"
       >
         Lewati ke konten utama
       </a>
 
-      <aside className="hidden lg:flex lg:w-64 lg:shrink-0 lg:flex-col border-r border-[var(--border)] bg-[var(--surface)] sticky top-0 h-dvh">
+      <aside
+        inert={drawerOpen}
+        aria-hidden={drawerOpen || undefined}
+        className="hidden lg:flex lg:w-64 lg:shrink-0 lg:flex-col border-r border-[var(--border)] bg-[var(--surface)] sticky top-0 h-dvh"
+      >
         {renderSidebarContent(false)}
       </aside>
 
@@ -336,13 +365,20 @@ export function AppShell({
             className="fixed inset-0 bg-black/45 cursor-pointer"
             onClick={() => setDrawerOpen(false)}
           />
-          <aside className="fixed inset-y-0 left-0 z-10 w-[280px] max-w-[85vw] border-r border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-dialog)]">
+          <aside
+            ref={drawerPanelRef}
+            className="fixed inset-y-0 left-0 z-10 w-[280px] max-w-[85vw] border-r border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-dialog)]"
+          >
             {renderSidebarContent(true)}
           </aside>
         </div>
       )}
 
-      <div className="flex min-w-0 flex-1 flex-col">
+      <div
+        inert={drawerOpen}
+        aria-hidden={drawerOpen || undefined}
+        className="flex min-w-0 flex-1 flex-col"
+      >
         <header className="sticky top-0 z-30 flex h-16 shrink-0 items-center gap-2 sm:gap-3 border-b border-[var(--border)] bg-[var(--surface)] px-3 sm:px-5">
           <Button
             ref={menuTriggerRef}
@@ -374,7 +410,7 @@ export function AppShell({
               value={searchValue}
               onChange={(e) => onSearchChange(e.target.value)}
               placeholder="Cari file..."
-              className="w-full min-h-[44px] sm:min-h-[38px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] pl-9 pr-9 text-sm text-[var(--fg)] placeholder:text-[var(--fg-muted)] transition-colors hover:border-[var(--fg-muted)]"
+              className="w-full min-h-[44px] sm:min-h-[38px] rounded-lg border border-[var(--border-strong)] bg-[var(--bg)] pl-9 pr-11 sm:pr-9 text-sm text-[var(--fg)] placeholder:text-[var(--fg-muted)] transition-colors hover:border-[var(--fg-muted)]"
             />
             {searchValue && (
               <button
@@ -384,7 +420,7 @@ export function AppShell({
                   onSearchChange("");
                   onSearchSubmit("");
                 }}
-                className="absolute right-1 inline-flex h-8 w-8 items-center justify-center rounded-md text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)]"
+                className="absolute right-0 inline-flex h-11 w-11 sm:right-1 sm:h-8 sm:w-8 items-center justify-center rounded-md text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)]"
               >
                 <X className="h-4 w-4" aria-hidden="true" />
               </button>
@@ -402,7 +438,7 @@ export function AppShell({
                   aria-expanded={newMenuOpen}
                   aria-label="Tambah baru"
                   onClick={() => setNewMenuOpen((open) => !open)}
-                  className="px-3 sm:px-3.5"
+                  className="min-w-[44px] px-3 sm:min-w-0 sm:px-3.5"
                 >
                   <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span className="hidden sm:inline">Baru</span>
