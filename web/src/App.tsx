@@ -1,15 +1,22 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertCircle, HardDrive, Share2, Shield, Trash2, Users } from "lucide-react";
-import { useCallback, useEffect, useState, type ReactNode } from "react";
+import { AlertCircle, Shield } from "lucide-react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
+import { NewFolderDialog } from "./components/features/FileContextModals";
+import { UploadTray } from "./components/features/UploadTray";
 import { AppShell, type AppRouteKey } from "./components/layout/AppShell";
 import { Badge } from "./components/ui/Badge";
 import { Button } from "./components/ui/Button";
 import { Skeleton } from "./components/ui/Skeleton";
 import { Toaster } from "./components/ui/Toaster";
+import { DriveView } from "./components/views/DriveView";
 import { LoginView } from "./components/views/LoginView";
+import { SharedByMeView } from "./components/views/SharedByMeView";
+import { SharedWithMeView } from "./components/views/SharedWithMeView";
+import { TrashView } from "./components/views/TrashView";
 import { ApiError, api, setUnauthorizedHandler } from "./lib/api";
 import { applyTheme, getInitialTheme, saveTheme, type ThemeMode } from "./lib/theme";
+import { UploadQueue, type UploadTask } from "./lib/uploader";
 import { sanitizeNextPath } from "./lib/utils";
 import type { AuthSession } from "./types";
 
@@ -54,35 +61,9 @@ function routeKeyFromPathname(pathname: string): AppRouteKey | null {
   }
 }
 
-function PlaceholderSection({
-  title,
-  description,
-  icon: Icon,
-  extra,
-}: {
-  title: string;
-  description: string;
-  icon: typeof HardDrive;
-  extra?: ReactNode;
-}) {
-  return (
-    <section className="mx-auto max-w-4xl view-enter">
-      <div className="mb-5">
-        <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)]">{title}</h1>
-        <p className="mt-1 text-sm text-[var(--fg-muted)]">{description}</p>
-      </div>
-      <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 text-center">
-        <div className="mx-auto mb-3 inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--surface-elevated)] text-[var(--fg-muted)]">
-          <Icon className="h-5 w-5" aria-hidden="true" />
-        </div>
-        <p className="text-sm font-medium text-[var(--fg)]">Segera hadir</p>
-        <p className="mt-1 text-sm text-[var(--fg-muted)]">
-          Halaman ini akan dilengkapi pada tahap berikutnya.
-        </p>
-        {extra}
-      </div>
-    </section>
-  );
+function readDrivePath(search: string): string {
+  const raw = new URLSearchParams(search).get("path") ?? "";
+  return raw.replace(/^\/+|\/+$/g, "");
 }
 
 function PublicSharePlaceholder({
@@ -177,6 +158,42 @@ export function App() {
   const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
   const [searchValue, setSearchValue] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([]);
+
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadQueueRef = useRef<UploadQueue | null>(null);
+
+  if (!uploadQueueRef.current) {
+    uploadQueueRef.current = new UploadQueue({
+      onChange: (tasks) => setUploadTasks(tasks),
+      onFileComplete: (task) => {
+        void queryClient.invalidateQueries({ queryKey: ["files"] });
+        void queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
+        toast.success(`"${task.file.name}" berhasil diunggah.`);
+      },
+      onFileError: (task, error) => {
+        toast.error(`Gagal mengunggah "${task.file.name}": ${error}`);
+      },
+    });
+  }
+
+  const hasActiveUploads = uploadTasks.some(
+    (t) =>
+      t.status === "queued" ||
+      t.status === "initializing" ||
+      t.status === "uploading" ||
+      t.status === "completing",
+  );
+
+  useEffect(() => {
+    if (!hasActiveUploads) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [hasActiveUploads]);
 
   useEffect(() => {
     applyTheme(theme);
@@ -205,6 +222,20 @@ export function App() {
 
   const shareToken = parseShareToken(location.pathname);
   const isLoginRoute = location.pathname === "/login";
+  const currentDrivePath = location.pathname === "/" ? readDrivePath(location.search) : "";
+
+  const enqueueUploads = useCallback((files: FileList | File[], destRelPath: string) => {
+    if (files.length === 0) return;
+    uploadQueueRef.current?.enqueue(files, { kind: "drive", destRelPath });
+  }, []);
+
+  const navigateDrivePath = useCallback(
+    (path: string) => {
+      const clean = path.replace(/^\/+|\/+$/g, "");
+      navigate(clean ? `/?path=${encodeURIComponent(clean)}` : "/");
+    },
+    [navigate],
+  );
 
   const authQuery = useQuery<AuthSession | null>({
     queryKey: ["auth", "me"],
@@ -238,6 +269,8 @@ export function App() {
   const logoutMutation = useMutation({
     mutationFn: () => api.logout(),
     onSuccess: () => {
+      uploadQueueRef.current?.cancelAll();
+      setUploadTasks([]);
       queryClient.clear();
       queryClient.setQueryData(["auth", "me"], null);
       setSearchValue("");
@@ -268,7 +301,16 @@ export function App() {
       const nextParam = new URLSearchParams(location.search).get("next");
       navigate(sanitizeNextPath(nextParam), { replace: true });
     }
-  }, [authQuery.isError, authQuery.isLoading, isLoginRoute, location.pathname, location.search, navigate, session, shareToken]);
+  }, [
+    authQuery.isError,
+    authQuery.isLoading,
+    isLoginRoute,
+    location.pathname,
+    location.search,
+    navigate,
+    session,
+    shareToken,
+  ]);
 
   if (shareToken) {
     return (
@@ -317,7 +359,9 @@ export function App() {
   }
 
   if (!session) {
-    const nextParam = isLoginRoute ? new URLSearchParams(location.search).get("next") : `${location.pathname}${location.search}`;
+    const nextParam = isLoginRoute
+      ? new URLSearchParams(location.search).get("next")
+      : `${location.pathname}${location.search}`;
     return (
       <>
         <LoginView
@@ -341,66 +385,58 @@ export function App() {
     }
   };
 
+  const clearSearch = () => {
+    setSearchValue("");
+    setSubmittedSearch("");
+  };
+
+  const openUploadPicker = () => {
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+      fileInputRef.current.click();
+    }
+  };
+
   let pageContent: ReactNode;
   if (routeKey === "drive") {
     pageContent = (
-      <PlaceholderSection
-        title="Drive Saya"
-        description="Simpan, atur, dan bagikan file pribadi Anda."
-        icon={HardDrive}
-        extra={
-          submittedSearch ? (
-            <div className="mt-4 inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-1.5 text-xs text-[var(--fg-muted)]">
-              <span>
-                Pencarian aktif: <strong className="text-[var(--fg)]">{submittedSearch}</strong>
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  setSearchValue("");
-                  setSubmittedSearch("");
-                }}
-                className="font-medium text-[var(--accent)] hover:underline"
-              >
-                Reset
-              </button>
-            </div>
-          ) : undefined
-        }
+      <DriveView
+        currentPath={currentDrivePath}
+        onNavigatePath={navigateDrivePath}
+        searchQuery={submittedSearch}
+        onClearSearch={clearSearch}
+        onUploadFiles={enqueueUploads}
+        onOpenNewFolder={() => setNewFolderOpen(true)}
+        onOpenUploadPicker={openUploadPicker}
+        baseUrl={session.base_url}
       />
     );
   } else if (routeKey === "shared-with-me") {
-    pageContent = (
-      <PlaceholderSection
-        title="Dibagikan kepada Saya"
-        description="File dan folder yang dibagikan pengguna lain kepada akun Anda."
-        icon={Users}
-      />
-    );
+    pageContent = <SharedWithMeView onNavigate={navigate} />;
   } else if (routeKey === "shared-by-me") {
-    pageContent = (
-      <PlaceholderSection
-        title="Dibagikan oleh Saya"
-        description="Kelola tautan dan izin akses item yang Anda bagikan."
-        icon={Share2}
-      />
-    );
+    pageContent = <SharedByMeView baseUrl={session.base_url} />;
   } else if (routeKey === "trash") {
-    pageContent = (
-      <PlaceholderSection
-        title="Sampah"
-        description="Item yang dihapus dapat dipulihkan sebelum masa simpan berakhir."
-        icon={Trash2}
-      />
-    );
+    pageContent = <TrashView />;
   } else if (routeKey === "admin") {
     pageContent =
       session.user.role === "admin" ? (
-        <PlaceholderSection
-          title="Admin"
-          description="Kelola pengguna, kuota, pengaturan sistem, dan log audit."
-          icon={Shield}
-        />
+        <section className="mx-auto max-w-4xl view-enter">
+          <div className="mb-5">
+            <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)]">Admin</h1>
+            <p className="mt-1 text-sm text-[var(--fg-muted)]">
+              Kelola pengguna, kuota, pengaturan sistem, dan log audit.
+            </p>
+          </div>
+          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 text-center">
+            <div className="mx-auto mb-3 inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--surface-elevated)] text-[var(--fg-muted)]">
+              <Shield className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <p className="text-sm font-medium text-[var(--fg)]">Segera hadir</p>
+            <p className="mt-1 text-sm text-[var(--fg-muted)]">
+              Halaman ini akan dilengkapi pada tahap berikutnya.
+            </p>
+          </div>
+        </section>
       ) : (
         <section className="mx-auto max-w-lg rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center space-y-3 view-enter">
           <h1 className="text-lg font-semibold text-[var(--fg)]">Akses ditolak</h1>
@@ -428,6 +464,20 @@ export function App() {
 
   return (
     <>
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="sr-only"
+        aria-hidden="true"
+        tabIndex={-1}
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            enqueueUploads(e.target.files, currentDrivePath);
+          }
+          e.target.value = "";
+        }}
+      />
       <AppShell
         user={session.user}
         effectiveQuotaBytes={session.effective_quota_bytes}
@@ -440,19 +490,25 @@ export function App() {
         searchValue={searchValue}
         onSearchChange={setSearchValue}
         onSearchSubmit={handleSearchSubmit}
-        onNewFolder={
-          routeKey === "drive"
-            ? () => toast.info("Pembuatan folder akan dilengkapi di tampilan Drive.")
-            : undefined
-        }
-        onUploadFiles={
-          routeKey === "drive"
-            ? () => toast.info("Unggah file akan dilengkapi di tampilan Drive.")
-            : undefined
-        }
+        onNewFolder={routeKey === "drive" ? () => setNewFolderOpen(true) : undefined}
+        onUploadFiles={routeKey === "drive" ? openUploadPicker : undefined}
       >
         {pageContent}
       </AppShell>
+
+      <NewFolderDialog
+        open={newFolderOpen}
+        onOpenChange={setNewFolderOpen}
+        parentPath={currentDrivePath}
+      />
+
+      <UploadTray
+        tasks={uploadTasks}
+        onRetry={(taskId) => uploadQueueRef.current?.retry(taskId)}
+        onCancel={(taskId) => uploadQueueRef.current?.cancel(taskId)}
+        onClearFinished={() => uploadQueueRef.current?.clearCompleted()}
+      />
+
       <Toaster theme={theme} />
     </>
   );
