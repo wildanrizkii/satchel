@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, Folder, Loader2 } from "lucide-react";
+import { ChevronRight, Folder, FolderPlus, Loader2, MapPin } from "lucide-react";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { api } from "../../lib/api";
@@ -251,6 +251,262 @@ export function RenameDialog({
   );
 }
 
+export function FolderPickerPanel({
+  crumbs,
+  browsePath,
+  onSelectPath,
+  sourcePaths,
+  sourceLabel,
+  folders,
+  isLoading,
+  isError,
+  isInvalidDescendant,
+  isSameDirMove,
+  error,
+  ariaLabel = "Lokasi tujuan",
+  onCreateFolder,
+}: {
+  crumbs: Array<{ label: string; path: string }>;
+  browsePath: string;
+  onSelectPath: (path: string) => void;
+  sourcePaths: string[];
+  sourceLabel?: string;
+  folders: FileEntry[];
+  isLoading: boolean;
+  isError: boolean;
+  isInvalidDescendant: boolean;
+  isSameDirMove: boolean;
+  error: string | null;
+  ariaLabel?: string;
+  onCreateFolder?: (name: string) => Promise<string>;
+}) {
+  const [creating, setCreating] = useState(false);
+  const [folderName, setFolderName] = useState("");
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [isCreating, setIsCreating] = useState(false);
+  const newFolderInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setCreating(false);
+    setFolderName("");
+    setCreateError(null);
+  }, [browsePath]);
+
+  const currentLocationPath = crumbs.map((c) => c.label).join(" / ");
+
+  const handleOpenCreate = () => {
+    setCreating(true);
+    setFolderName("");
+    setCreateError(null);
+    window.requestAnimationFrame(() => newFolderInputRef.current?.focus());
+  };
+
+  const handleCreateSubmit = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!onCreateFolder) return;
+    const msg = validateEntryName(folderName);
+    if (msg) {
+      setCreateError(msg);
+      return;
+    }
+    setCreateError(null);
+    setIsCreating(true);
+    try {
+      const createdPath = await onCreateFolder(folderName.trim());
+      setCreating(false);
+      setFolderName("");
+      onSelectPath(createdPath);
+    } catch (err) {
+      setCreateError(err instanceof Error ? err.message : "Gagal membuat folder.");
+    } finally {
+      setIsCreating(false);
+    }
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 space-y-1.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--fg-muted)]">
+            <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            Lokasi tujuan
+          </span>
+          {sourceLabel && (
+            <span className="truncate text-xs text-[var(--fg-muted)] max-w-full">
+              Asal: <span className="font-medium text-[var(--fg)]">{sourceLabel}</span>
+            </span>
+          )}
+        </div>
+        <nav aria-label={ariaLabel} className="flex flex-wrap items-center gap-0.5 text-xs">
+          {crumbs.map((crumb, idx) => {
+            const isLast = idx === crumbs.length - 1;
+            return (
+              <div key={crumb.path || "root"} className="flex items-center gap-0.5 min-w-0">
+                {idx > 0 && (
+                  <ChevronRight
+                    className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]"
+                    aria-hidden="true"
+                  />
+                )}
+                <button
+                  type="button"
+                  disabled={isLast}
+                  onClick={() => onSelectPath(crumb.path)}
+                  className={cn(
+                    "rounded px-1.5 py-1 truncate max-w-[160px] min-h-[32px] sm:min-h-[26px]",
+                    isLast
+                      ? "font-semibold text-[var(--fg)] cursor-default"
+                      : "text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)]",
+                  )}
+                >
+                  {crumb.label}
+                </button>
+              </div>
+            );
+          })}
+        </nav>
+      </div>
+
+      {onCreateFolder && (
+        <div>
+          {creating ? (
+            <form
+              onSubmit={(e) => void handleCreateSubmit(e)}
+              className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-2.5 space-y-2"
+            >
+              <Label htmlFor="move-picker-new-folder" className="text-xs">
+                Folder baru di <span className="font-mono">{currentLocationPath}</span>
+              </Label>
+              <div className="flex flex-col sm:flex-row gap-2">
+                <Input
+                  ref={newFolderInputRef}
+                  id="move-picker-new-folder"
+                  value={folderName}
+                  onChange={(e) => {
+                    setFolderName(e.target.value);
+                    if (createError) setCreateError(null);
+                  }}
+                  placeholder="Nama folder baru"
+                  hasError={Boolean(createError)}
+                  disabled={isCreating}
+                  autoComplete="off"
+                  className="flex-1 text-base sm:text-sm"
+                />
+                <div className="flex gap-1.5 shrink-0">
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={isCreating}
+                  >
+                    {isCreating && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+                    Buat
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    disabled={isCreating}
+                    onClick={() => {
+                      setCreating(false);
+                      setFolderName("");
+                      setCreateError(null);
+                    }}
+                  >
+                    Batal
+                  </Button>
+                </div>
+              </div>
+              {createError && (
+                <p role="alert" className="text-xs text-[var(--danger-soft-fg)]">
+                  {createError}
+                </p>
+              )}
+            </form>
+          ) : (
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={isInvalidDescendant}
+              onClick={handleOpenCreate}
+            >
+              <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
+              Folder baru di sini
+            </Button>
+          )}
+        </div>
+      )}
+
+      <div className="min-h-[180px] max-h-[280px] overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
+        {isLoading ? (
+          <div className="p-3 space-y-2">
+            <Skeleton className="h-9 w-full" />
+            <Skeleton className="h-9 w-full" />
+            <Skeleton className="h-9 w-3/4" />
+          </div>
+        ) : isError ? (
+          <div className="p-4 text-center text-sm text-[var(--danger-soft-fg)]">
+            Gagal memuat daftar folder.
+          </div>
+        ) : folders.length === 0 ? (
+          <div className="flex h-[180px] items-center justify-center px-4 text-center text-sm text-[var(--fg-muted)]">
+            Tidak ada subfolder di lokasi ini.
+          </div>
+        ) : (
+          <ul className="divide-y divide-[var(--border)]">
+            {folders.map((folder) => {
+              const blocked = isDescendantOrSelf(folder.rel_path, sourcePaths);
+              return (
+                <li key={folder.rel_path}>
+                  <button
+                    type="button"
+                    disabled={blocked}
+                    onClick={() => onSelectPath(folder.rel_path)}
+                    className="flex w-full min-h-[44px] sm:min-h-[40px] items-center justify-between gap-2 px-3 text-left text-sm text-[var(--fg)] hover:bg-[var(--surface-elevated)] disabled:opacity-45 disabled:hover:bg-transparent"
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <Folder
+                        className="h-4 w-4 shrink-0 text-[var(--accent)]"
+                        aria-hidden="true"
+                      />
+                      <span className="truncate">{folder.name}</span>
+                    </span>
+                    <ChevronRight
+                      className="h-4 w-4 shrink-0 text-[var(--fg-muted)]"
+                      aria-hidden="true"
+                    />
+                  </button>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </div>
+
+      <p className="truncate text-xs text-[var(--fg-muted)]">
+        Target dipilih: <span className="font-medium text-[var(--fg)]">{currentLocationPath}</span>
+      </p>
+
+      {isInvalidDescendant && (
+        <p className="text-xs text-[var(--warning-soft-fg)]">
+          Tidak dapat memilih folder yang sama atau berada di dalam item sumber.
+        </p>
+      )}
+      {!isInvalidDescendant && isSameDirMove && (
+        <p className="text-xs text-[var(--fg-muted)]">
+          Item sudah berada di folder ini. Pilih folder lain.
+        </p>
+      )}
+      {error && (
+        <p role="alert" className="text-xs text-[var(--danger-soft-fg)]">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 export function MoveCopyDialog({
   mode,
   entries,
@@ -339,103 +595,45 @@ export function MoveCopyDialog({
       ? `Pilih folder tujuan untuk "${entries[0].name}".`
       : `Pilih folder tujuan untuk ${entries.length} item terpilih.`;
 
+  const handleCreateFolderInPicker = async (name: string) => {
+    const res = await api.mkdir(browsePath, name);
+    await queryClient.invalidateQueries({ queryKey: ["files"] });
+    toast.success(`Folder "${name}" berhasil dibuat.`);
+    return res.path;
+  };
+
+  const sourceLabel = (() => {
+    if (entries.length === 0) return undefined;
+    const parents = new Set(
+      entries.map((e) => {
+        const idx = e.rel_path.lastIndexOf("/");
+        return idx === -1 ? "" : e.rel_path.slice(0, idx);
+      }),
+    );
+    if (parents.size > 1) return "Beberapa lokasi";
+    const only = [...parents][0];
+    if (!only) return "Drive Saya";
+    return `Drive Saya / ${only.split("/").join(" / ")}`;
+  })();
+
   return (
     <Dialog open={Boolean(mode)} onOpenChange={(open) => !open && onClose()}>
       <DialogContent size="md" title={title} description={description}>
         <div className="space-y-4">
-          <nav
-            aria-label="Lokasi tujuan"
-            className="flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
-          >
-            {crumbs.map((crumb, idx) => {
-              const isLast = idx === crumbs.length - 1;
-              return (
-                <div key={crumb.path || "root"} className="flex items-center gap-1 min-w-0">
-                  {idx > 0 && (
-                    <ChevronRight
-                      className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <button
-                    type="button"
-                    disabled={isLast}
-                    onClick={() => setBrowsePath(crumb.path)}
-                    className={cn(
-                      "rounded px-1.5 py-1 truncate max-w-[160px] min-h-[32px] sm:min-h-[26px]",
-                      isLast
-                        ? "font-semibold text-[var(--fg)] cursor-default"
-                        : "text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)]",
-                    )}
-                  >
-                    {crumb.label}
-                  </button>
-                </div>
-              );
-            })}
-          </nav>
-
-          <div className="min-h-[180px] max-h-[280px] overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-            {listQuery.isLoading ? (
-              <div className="p-3 space-y-2">
-                <Skeleton className="h-9 w-full" />
-                <Skeleton className="h-9 w-full" />
-                <Skeleton className="h-9 w-3/4" />
-              </div>
-            ) : listQuery.isError ? (
-              <div className="p-4 text-center text-sm text-[var(--danger-soft-fg)]">
-                Gagal memuat daftar folder.
-              </div>
-            ) : folders.length === 0 ? (
-              <div className="flex h-[180px] items-center justify-center px-4 text-center text-sm text-[var(--fg-muted)]">
-                Tidak ada subfolder di lokasi ini.
-              </div>
-            ) : (
-              <ul className="divide-y divide-[var(--border)]">
-                {folders.map((folder) => {
-                  const blocked = isDescendantOrSelf(folder.rel_path, sourcePaths);
-                  return (
-                    <li key={folder.rel_path}>
-                      <button
-                        type="button"
-                        disabled={blocked}
-                        onClick={() => setBrowsePath(folder.rel_path)}
-                        className="flex w-full min-h-[44px] sm:min-h-[40px] items-center justify-between gap-2 px-3 text-left text-sm text-[var(--fg)] hover:bg-[var(--surface-elevated)] disabled:opacity-45 disabled:hover:bg-transparent"
-                      >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <Folder
-                            className="h-4 w-4 shrink-0 text-[var(--accent)]"
-                            aria-hidden="true"
-                          />
-                          <span className="truncate">{folder.name}</span>
-                        </span>
-                        <ChevronRight
-                          className="h-4 w-4 shrink-0 text-[var(--fg-muted)]"
-                          aria-hidden="true"
-                        />
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-
-          {isDescendantOrSelf(browsePath, sourcePaths) && (
-            <p className="text-xs text-[var(--warning-soft-fg)]">
-              Tidak dapat memilih folder yang sama atau berada di dalam item sumber.
-            </p>
-          )}
-          {!isDescendantOrSelf(browsePath, sourcePaths) && isSameDirMove && (
-            <p className="text-xs text-[var(--fg-muted)]">
-              Item sudah berada di folder ini. Pilih folder lain.
-            </p>
-          )}
-          {error && (
-            <p role="alert" className="text-xs text-[var(--danger-soft-fg)]">
-              {error}
-            </p>
-          )}
+          <FolderPickerPanel
+            crumbs={crumbs}
+            browsePath={browsePath}
+            onSelectPath={setBrowsePath}
+            sourcePaths={sourcePaths}
+            sourceLabel={sourceLabel}
+            folders={folders}
+            isLoading={listQuery.isLoading}
+            isError={listQuery.isError}
+            isInvalidDescendant={isDescendantOrSelf(browsePath, sourcePaths)}
+            isSameDirMove={isSameDirMove}
+            error={error}
+            onCreateFolder={handleCreateFolderInPicker}
+          />
 
           <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
             <Button variant="secondary" onClick={onClose} disabled={mutation.isPending}>

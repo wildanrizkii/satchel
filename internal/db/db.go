@@ -13,6 +13,8 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+const DefaultUserQuotaBytes int64 = 25 * 1024 * 1024 * 1024
+
 const schemaV1 = `
 CREATE TABLE IF NOT EXISTS users (
 	id TEXT PRIMARY KEY,
@@ -134,6 +136,7 @@ func Open(dataDir string) (*DB, error) {
 		filepath.Join(dataDir, "files", "users"),
 		filepath.Join(dataDir, "uploads"),
 		filepath.Join(dataDir, "trash"),
+		filepath.Join(dataDir, "thumbs"),
 	}
 	for _, dir := range dirs {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
@@ -199,42 +202,124 @@ func migrate(sqlDB *sql.DB) error {
 	if err := sqlDB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return fmt.Errorf("read user_version: %w", err)
 	}
-	if version >= 1 {
-		return nil
-	}
+	if version < 1 {
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			return fmt.Errorf("begin schema migration: %w", err)
+		}
+		defer tx.Rollback()
 
-	tx, err := sqlDB.Begin()
-	if err != nil {
-		return fmt.Errorf("begin schema migration: %w", err)
-	}
-	defer tx.Rollback()
+		if _, err := tx.Exec(schemaV1); err != nil {
+			return fmt.Errorf("apply schema v1: %w", err)
+		}
 
-	if _, err := tx.Exec(schemaV1); err != nil {
-		return fmt.Errorf("apply schema v1: %w", err)
-	}
+		now := time.Now().UTC().Format(time.RFC3339)
+		defaults := [][2]string{
+			{"trash_retention_days", "30"},
+			{"default_quota_bytes", "26843545600"},
+			{"registration_disabled", "1"},
+		}
+		for _, kv := range defaults {
+			if _, err := tx.Exec(
+				`INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)`,
+				kv[0], kv[1], now,
+			); err != nil {
+				return fmt.Errorf("seed setting %s: %w", kv[0], err)
+			}
+		}
 
-	now := time.Now().UTC().Format(time.RFC3339)
-	defaults := [][2]string{
-		{"trash_retention_days", "30"},
-		{"default_quota_bytes", "-1"},
-		{"registration_disabled", "1"},
-	}
-	for _, kv := range defaults {
-		if _, err := tx.Exec(
-			`INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)`,
-			kv[0], kv[1], now,
-		); err != nil {
-			return fmt.Errorf("seed setting %s: %w", kv[0], err)
+		if _, err := tx.Exec("PRAGMA user_version = 1"); err != nil {
+			return fmt.Errorf("set user_version: %w", err)
+		}
+
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit schema migration: %w", err)
 		}
 	}
 
-	if _, err := tx.Exec("PRAGMA user_version = 1"); err != nil {
-		return fmt.Errorf("set user_version: %w", err)
+	if version < 2 {
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			return fmt.Errorf("begin schema v2 migration: %w", err)
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`ALTER TABLE users ADD COLUMN email TEXT`); err != nil {
+			return fmt.Errorf("add users.email column: %w", err)
+		}
+		if _, err := tx.Exec(
+			`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique
+			 ON users(email COLLATE NOCASE)
+			 WHERE email IS NOT NULL AND email != ''`,
+		); err != nil {
+			return fmt.Errorf("create idx_users_email_unique: %w", err)
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 2"); err != nil {
+			return fmt.Errorf("set user_version 2: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit schema v2 migration: %w", err)
+		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit schema migration: %w", err)
+	if version < 3 {
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			return fmt.Errorf("begin schema v3 migration: %w", err)
+		}
+		defer tx.Rollback()
+
+		now := time.Now().UTC().Format(time.RFC3339)
+		if _, err := tx.Exec(
+			`INSERT INTO settings (key, value, updated_at) VALUES ('default_quota_bytes', ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+			 WHERE settings.value = '-1'`,
+			fmt.Sprintf("%d", DefaultUserQuotaBytes), now,
+		); err != nil {
+			return fmt.Errorf("set default 25GB quota: %w", err)
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 3"); err != nil {
+			return fmt.Errorf("set user_version 3: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit schema v3 migration: %w", err)
+		}
 	}
+
+	if version < 4 {
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			return fmt.Errorf("begin schema v4 migration: %w", err)
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`
+			CREATE TABLE IF NOT EXISTS favorites (
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				rel_path TEXT NOT NULL,
+				kind TEXT NOT NULL CHECK(kind IN ('file','dir')),
+				created_at TEXT NOT NULL,
+				PRIMARY KEY (user_id, rel_path)
+			);
+			CREATE TABLE IF NOT EXISTS recent_files (
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				rel_path TEXT NOT NULL,
+				kind TEXT NOT NULL CHECK(kind IN ('file','dir')),
+				last_opened_at TEXT NOT NULL,
+				PRIMARY KEY (user_id, rel_path)
+			);
+			CREATE INDEX IF NOT EXISTS idx_recent_files_user_time ON recent_files(user_id, last_opened_at DESC);
+		`); err != nil {
+			return fmt.Errorf("apply schema v4: %w", err)
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 4"); err != nil {
+			return fmt.Errorf("set user_version 4: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit schema v4 migration: %w", err)
+		}
+	}
+
 	return nil
 }
 

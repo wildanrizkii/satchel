@@ -271,6 +271,7 @@ func (s *server) handleFilesDownload(w http.ResponseWriter, r *http.Request) {
 		s.serveUserZip(w, r, u.ID, []string{""}, "satchel-download.zip")
 		return
 	}
+	s.recordRecentFile(r.Context(), u.ID, rel, "file")
 	s.serveUserFileDownload(w, r, u.ID, rel, "")
 }
 
@@ -366,6 +367,7 @@ func (s *server) handleFilesPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cannot preview a directory")
 		return
 	}
+	s.recordRecentFile(r.Context(), u.ID, rel, "file")
 	s.servePreview(w, r, u.ID, rel, path.Base(rel), false)
 }
 
@@ -555,6 +557,7 @@ func (s *server) handleUploadsComplete(w http.ResponseWriter, r *http.Request) {
 		writeStorageErr(w, err)
 		return
 	}
+	s.recordRecentFile(r.Context(), u.ID, finalRel, "file")
 	s.logAudit(r.Context(), u.ID, "", "file.upload", "ok", s.clientIP(r), finalRel, fmt.Sprintf("%d bytes", size))
 	writeJSON(w, http.StatusOK, map[string]any{"path": finalRel, "size": size})
 }

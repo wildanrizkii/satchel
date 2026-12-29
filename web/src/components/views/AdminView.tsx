@@ -31,7 +31,12 @@ import { Button } from "../ui/Button";
 import { Dialog, DialogContent } from "../ui/Dialog";
 import { Input, Label } from "../ui/Input";
 import { Select, type SelectOption } from "../ui/Select";
-import { Skeleton } from "../ui/Skeleton";
+import {
+  AdminAuditSkeleton,
+  AdminSettingsSkeleton,
+  AdminUsersSkeleton,
+} from "../ui/Skeleton";
+import { ErrorState } from "../ui/StateBlock";
 import { Switch } from "../ui/Switch";
 
 type AdminTab = "users" | "settings" | "audit";
@@ -69,6 +74,9 @@ const AUDIT_ACTION_OPTIONS: SelectOption[] = [
   { value: "all", label: "Semua aksi" },
   { value: "auth.login", label: "auth.login" },
   { value: "auth.logout", label: "auth.logout" },
+  { value: "auth.profile.update", label: "auth.profile.update" },
+  { value: "auth.password.change", label: "auth.password.change" },
+  { value: "auth.session.revoke", label: "auth.session.revoke" },
   { value: "file.mkdir", label: "file.mkdir" },
   { value: "file.rename", label: "file.rename" },
   { value: "file.move", label: "file.move" },
@@ -532,6 +540,7 @@ function UsersTab({ currentUserId }: { currentUserId: string }) {
   const [createOpen, setCreateOpen] = useState(false);
   const [editingUser, setEditingUser] = useState<User | null>(null);
   const [deletingUser, setDeletingUser] = useState<User | null>(null);
+  const [deleteUserFiles, setDeleteUserFiles] = useState(false);
 
   const usersQuery = useQuery({
     queryKey: ["admin", "users"],
@@ -550,11 +559,17 @@ function UsersTab({ currentUserId }: { currentUserId: string }) {
   };
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.adminDeleteUser(id),
-    onSuccess: () => {
+    mutationFn: ({ id, deleteFiles }: { id: string; deleteFiles: boolean }) =>
+      api.adminDeleteUser(id, deleteFiles),
+    onSuccess: (res) => {
       refreshUsers();
-      toast.success("Pengguna berhasil dihapus.");
+      toast.success(
+        res.files_deleted
+          ? "Pengguna dan seluruh filenya di disk berhasil dihapus."
+          : "Pengguna berhasil dihapus.",
+      );
       setDeletingUser(null);
+      setDeleteUserFiles(false);
     },
     onError: (err) => {
       toast.error(err instanceof Error ? err.message : "Gagal menghapus pengguna.");
@@ -577,25 +592,16 @@ function UsersTab({ currentUserId }: { currentUserId: string }) {
       </div>
 
       {usersQuery.isLoading ? (
-        <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-          <Skeleton className="h-12 w-full" />
-          <Skeleton className="h-12 w-full" />
-          <Skeleton className="h-12 w-2/3" />
-        </div>
+        <AdminUsersSkeleton />
       ) : usersQuery.isError ? (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-          <div className="flex items-start gap-2.5 text-sm text-[var(--danger-soft-fg)]">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>
-              {usersQuery.error instanceof Error
-                ? usersQuery.error.message
-                : "Gagal memuat daftar pengguna."}
-            </span>
-          </div>
-          <Button variant="secondary" onClick={() => void usersQuery.refetch()}>
-            Coba lagi
-          </Button>
-        </div>
+        <ErrorState
+          message={
+            usersQuery.error instanceof Error
+              ? usersQuery.error.message
+              : "Gagal memuat daftar pengguna."
+          }
+          onRetry={() => void usersQuery.refetch()}
+        />
       ) : (
         <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
           <div className="hidden lg:grid grid-cols-[minmax(0,1.4fr)_100px_minmax(0,1.2fr)_110px_auto] items-center gap-4 border-b border-[var(--border)] bg-[var(--surface-elevated)] px-4 py-2.5 text-xs font-medium text-[var(--fg-muted)]">
@@ -699,7 +705,12 @@ function UsersTab({ currentUserId }: { currentUserId: string }) {
 
       <Dialog
         open={Boolean(deletingUser)}
-        onOpenChange={(open) => !open && setDeletingUser(null)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setDeletingUser(null);
+            setDeleteUserFiles(false);
+          }
+        }}
       >
         <DialogContent
           size="sm"
@@ -710,24 +721,47 @@ function UsersTab({ currentUserId }: { currentUserId: string }) {
               : ""
           }
         >
-          <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
-            <Button
-              variant="secondary"
-              onClick={() => setDeletingUser(null)}
-              disabled={deleteMutation.isPending}
-            >
-              Batal
-            </Button>
-            <Button
-              variant="danger"
-              disabled={deleteMutation.isPending}
-              onClick={() => deletingUser && deleteMutation.mutate(deletingUser.id)}
-            >
-              {deleteMutation.isPending && (
-                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-              )}
-              Hapus
-            </Button>
+          <div className="space-y-4">
+            <label className="flex items-start gap-2.5 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 text-sm cursor-pointer">
+              <input
+                type="checkbox"
+                checked={deleteUserFiles}
+                onChange={(e) => setDeleteUserFiles(e.target.checked)}
+                disabled={deleteMutation.isPending}
+                className="mt-0.5 h-4 w-4 accent-[var(--danger)] cursor-pointer"
+              />
+              <span className="text-[var(--fg)]">
+                Hapus juga seluruh file pengguna dari disk
+                <span className="block text-xs text-[var(--fg-muted)]">
+                  Tindakan ini permanen dan menghapus cache thumbnail milik pengguna.
+                </span>
+              </span>
+            </label>
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+              <Button
+                variant="secondary"
+                onClick={() => {
+                  setDeletingUser(null);
+                  setDeleteUserFiles(false);
+                }}
+                disabled={deleteMutation.isPending}
+              >
+                Batal
+              </Button>
+              <Button
+                variant="danger"
+                disabled={deleteMutation.isPending}
+                onClick={() =>
+                  deletingUser &&
+                  deleteMutation.mutate({ id: deletingUser.id, deleteFiles: deleteUserFiles })
+                }
+              >
+                {deleteMutation.isPending && (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                )}
+                Hapus
+              </Button>
+            </div>
           </div>
         </DialogContent>
       </Dialog>
@@ -815,7 +849,7 @@ function StorageSettingsTab() {
   };
 
   return (
-    <div className="space-y-5 max-w-2xl">
+    <div className="space-y-5 w-full">
       <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 space-y-4">
         <div className="space-y-1">
           <h2 className="text-base font-semibold text-[var(--fg)]">Pemeliharaan Disk</h2>
@@ -867,22 +901,16 @@ function StorageSettingsTab() {
         </div>
 
         {settingsQuery.isLoading ? (
-          <div className="space-y-3">
-            <Skeleton className="h-10 w-full" />
-            <Skeleton className="h-10 w-full" />
-            <Skeleton className="h-12 w-full" />
-          </div>
+          <AdminSettingsSkeleton />
         ) : settingsQuery.isError ? (
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-4">
-            <span className="text-sm text-[var(--danger-soft-fg)]">
-              {settingsQuery.error instanceof Error
+          <ErrorState
+            message={
+              settingsQuery.error instanceof Error
                 ? settingsQuery.error.message
-                : "Gagal memuat pengaturan."}
-            </span>
-            <Button variant="secondary" size="sm" onClick={() => void settingsQuery.refetch()}>
-              Coba lagi
-            </Button>
-          </div>
+                : "Gagal memuat pengaturan."
+            }
+            onRetry={() => void settingsQuery.refetch()}
+          />
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="space-y-1.5">
@@ -1082,22 +1110,16 @@ function AuditLogTab() {
       </form>
 
       {auditQuery.isLoading ? (
-        <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-          <Skeleton className="h-10 w-full" />
-          <Skeleton className="h-10 w-full" />
-          <Skeleton className="h-10 w-full" />
-        </div>
+        <AdminAuditSkeleton />
       ) : auditQuery.isError ? (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-          <span className="text-sm text-[var(--danger-soft-fg)]">
-            {auditQuery.error instanceof Error
+        <ErrorState
+          message={
+            auditQuery.error instanceof Error
               ? auditQuery.error.message
-              : "Gagal memuat log audit."}
-          </span>
-          <Button variant="secondary" onClick={() => void auditQuery.refetch()}>
-            Coba lagi
-          </Button>
-        </div>
+              : "Gagal memuat log audit."
+          }
+          onRetry={() => void auditQuery.refetch()}
+        />
       ) : entries.length === 0 ? (
         <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-6 py-12 text-center">
           <p className="text-sm font-medium text-[var(--fg)]">Tidak ada entri audit</p>
@@ -1222,7 +1244,7 @@ export function AdminView({ currentUserId }: { currentUserId: string }) {
   };
 
   return (
-    <section className="mx-auto max-w-6xl space-y-5 view-enter">
+    <section className="w-full space-y-5 view-enter">
       <div>
         <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)]">Admin</h1>
         <p className="mt-1 text-sm text-[var(--fg-muted)]">

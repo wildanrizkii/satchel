@@ -676,3 +676,184 @@ func TestRateLimiterHashesKeysReserveAndEvictsColdEntries(t *testing.T) {
 		t.Fatal("expected Reserve on hot-victim to remain blocked")
 	}
 }
+
+func strPtr(s string) *string  { return &s }
+func strPtrPtr(s *string) **string { return &s }
+
+func TestAuthenticateByUsernameOrEmail(t *testing.T) {
+	database := openTestDB(t)
+	store := NewUserStore(database)
+	ctx := context.Background()
+
+	u, err := store.CreateUser(ctx, "alice", "Alice", "user", "secret-pass-1", nil)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	email := "alice@example.com"
+	updated, err := store.UpdateProfile(ctx, u.ID, ProfilePatch{Email: strPtrPtr(&email)})
+	if err != nil {
+		t.Fatalf("UpdateProfile set email: %v", err)
+	}
+	if updated.Email == nil || *updated.Email != "alice@example.com" {
+		t.Fatalf("expected email alice@example.com, got %v", updated.Email)
+	}
+
+	gotUser, err := store.Authenticate(ctx, "ALICE", "secret-pass-1")
+	if err != nil {
+		t.Fatalf("login by username failed: %v", err)
+	}
+	if gotUser.Email == nil || *gotUser.Email != "alice@example.com" {
+		t.Fatalf("Authenticate by username missing email: %v", gotUser.Email)
+	}
+
+	gotEmail, err := store.Authenticate(ctx, "Alice@Example.COM", "secret-pass-1")
+	if err != nil {
+		t.Fatalf("login by email failed: %v", err)
+	}
+	if gotEmail.ID != u.ID {
+		t.Fatalf("login by email returned wrong user %s, want %s", gotEmail.ID, u.ID)
+	}
+
+	disabled := true
+	if _, err := store.UpdateUser(ctx, u.ID, UserPatch{Disabled: &disabled}); err != nil {
+		t.Fatalf("disable user: %v", err)
+	}
+	if _, err := store.Authenticate(ctx, "alice@example.com", "secret-pass-1"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected ErrInvalidCredentials for disabled user email login, got %v", err)
+	}
+}
+
+func TestUpdateProfileValidationAndUniqueness(t *testing.T) {
+	database := openTestDB(t)
+	store := NewUserStore(database)
+	ctx := context.Background()
+
+	alice, err := store.CreateUser(ctx, "alice", "Alice", "user", "secret-pass-1", nil)
+	if err != nil {
+		t.Fatalf("CreateUser alice: %v", err)
+	}
+	bob, err := store.CreateUser(ctx, "bob", "Bob", "user", "secret-pass-2", nil)
+	if err != nil {
+		t.Fatalf("CreateUser bob: %v", err)
+	}
+
+	// Reject username containing @, whitespace, or > 64 chars.
+	for _, bad := range []string{"", "   ", "bob@example.com", "has space", strings.Repeat("a", 65)} {
+		if _, err := store.UpdateProfile(ctx, alice.ID, ProfilePatch{Username: strPtr(bad)}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("username %q: got err %v, want ErrInvalidInput", bad, err)
+		}
+	}
+	// CreateUser must also reject @ or whitespace in username.
+	if _, err := store.CreateUser(ctx, "evil@example.com", "Evil", "user", "secret-pass-3", nil); !errors.Is(err, ErrInvalidInput) {
+		t.Errorf("CreateUser with @ username: got err %v, want ErrInvalidInput", err)
+	}
+
+	// Reject invalid email formats.
+	for _, bad := range []string{"not-an-email", "Alice <alice@example.com>", "a@localhost", "a b@example.com", strings.Repeat("a", 250) + "@b.com"} {
+		if _, err := store.UpdateProfile(ctx, alice.ID, ProfilePatch{Email: strPtrPtr(strPtr(bad))}); !errors.Is(err, ErrInvalidInput) {
+			t.Errorf("email %q: got err %v, want ErrInvalidInput", bad, err)
+		}
+	}
+
+	// Valid email is normalized to lowercase.
+	updated, err := store.UpdateProfile(ctx, alice.ID, ProfilePatch{
+		DisplayName: strPtr("  Alice Wonderland  "),
+		Username:    strPtr("alice_w"),
+		Email:       strPtrPtr(strPtr("  Alice.W@Example.COM ")),
+	})
+	if err != nil {
+		t.Fatalf("UpdateProfile valid: %v", err)
+	}
+	if updated.DisplayName != "Alice Wonderland" || updated.Username != "alice_w" {
+		t.Fatalf("unexpected updated fields: %+v", updated)
+	}
+	if updated.Email == nil || *updated.Email != "alice.w@example.com" {
+		t.Fatalf("expected normalized email, got %v", updated.Email)
+	}
+
+	// Duplicate username / email return distinct errors (case-insensitive).
+	if _, err := store.UpdateProfile(ctx, bob.ID, ProfilePatch{Username: strPtr("ALICE_W")}); !errors.Is(err, ErrDuplicateUsername) {
+		t.Fatalf("duplicate username err = %v, want ErrDuplicateUsername", err)
+	}
+	if _, err := store.UpdateProfile(ctx, bob.ID, ProfilePatch{Email: strPtrPtr(strPtr("ALICE.W@example.com"))}); !errors.Is(err, ErrDuplicateEmail) {
+		t.Fatalf("duplicate email err = %v, want ErrDuplicateEmail", err)
+	}
+
+	// Empty string clears email to NULL.
+	cleared, err := store.UpdateProfile(ctx, alice.ID, ProfilePatch{Email: strPtrPtr(strPtr(""))})
+	if err != nil {
+		t.Fatalf("clear email: %v", err)
+	}
+	if cleared.Email != nil {
+		t.Fatalf("expected nil email after clearing, got %q", *cleared.Email)
+	}
+
+	// SessionStore.Lookup must reflect email on the returned User.
+	sessions := NewSessionStore(database, "auto", nil)
+	tok, _, err := sessions.Create(ctx, bob.ID, "127.0.0.1", "ua")
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	bobEmail := "bob@example.com"
+	if _, err := store.UpdateProfile(ctx, bob.ID, ProfilePatch{Email: strPtrPtr(&bobEmail)}); err != nil {
+		t.Fatalf("set bob email: %v", err)
+	}
+	lookedUp, err := sessions.Lookup(ctx, tok)
+	if err != nil {
+		t.Fatalf("session lookup: %v", err)
+	}
+	if lookedUp.Email == nil || *lookedUp.Email != "bob@example.com" {
+		t.Fatalf("session lookup email = %v, want bob@example.com", lookedUp.Email)
+	}
+}
+
+func TestVerifyUserPasswordAndChangePassword(t *testing.T) {
+	database := openTestDB(t)
+	store := NewUserStore(database)
+	sessions := NewSessionStore(database, "auto", nil)
+	ctx := context.Background()
+
+	alice, err := store.CreateUser(ctx, "alice", "Alice", "user", "old-pass-123", nil)
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	ok, err := store.VerifyUserPassword(ctx, alice.ID, "old-pass-123")
+	if err != nil || !ok {
+		t.Fatalf("VerifyUserPassword correct: ok=%v err=%v", ok, err)
+	}
+	ok, err = store.VerifyUserPassword(ctx, alice.ID, "wrong-pass")
+	if err != nil || ok {
+		t.Fatalf("VerifyUserPassword wrong: ok=%v err=%v", ok, err)
+	}
+
+	desktopTok, _, err := sessions.Create(ctx, alice.ID, "127.0.0.1", "desktop")
+	if err != nil {
+		t.Fatalf("create desktop session: %v", err)
+	}
+	mobileTok, _, err := sessions.Create(ctx, alice.ID, "127.0.0.2", "mobile")
+	if err != nil {
+		t.Fatalf("create mobile session: %v", err)
+	}
+
+	if err := store.ChangePassword(ctx, alice.ID, "short", desktopTok); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("expected ErrInvalidInput for short password, got %v", err)
+	}
+
+	if err := store.ChangePassword(ctx, alice.ID, "new-strong-pass-456", desktopTok); err != nil {
+		t.Fatalf("ChangePassword: %v", err)
+	}
+
+	if _, err := sessions.Lookup(ctx, desktopTok); err != nil {
+		t.Fatalf("expected current desktop session to stay active, got %v", err)
+	}
+	if _, err := sessions.Lookup(ctx, mobileTok); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected other mobile session to be revoked, got %v", err)
+	}
+	if _, err := store.Authenticate(ctx, "alice", "old-pass-123"); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("expected old password to fail, got %v", err)
+	}
+	if _, err := store.Authenticate(ctx, "alice", "new-strong-pass-456"); err != nil {
+		t.Fatalf("expected new password to succeed, got %v", err)
+	}
+}

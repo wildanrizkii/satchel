@@ -7,8 +7,11 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/mail"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"satchel/internal/db"
 )
@@ -17,24 +20,38 @@ var (
 	ErrNotFound           = errors.New("not found")
 	ErrInvalidCredentials = errors.New("invalid credentials")
 	ErrDuplicateUsername  = errors.New("username already exists")
+	ErrDuplicateEmail     = errors.New("email already exists")
 	ErrInvalidInput       = errors.New("invalid input")
 )
 
 const (
-	defaultDirLimit = 20
-	maxDirLimit     = 50
+	defaultDirLimit     = 20
+	maxDirLimit         = 50
+	maxUsernameLen      = 64
+	maxDisplayNameLen   = 128
+	maxEmailLen         = 254
+	minSelfPasswordLen  = 8
 )
 
 type User struct {
-	ID          string `json:"id"`
-	Username    string `json:"username"`
-	DisplayName string `json:"display_name"`
-	Role        string `json:"role"`
-	QuotaBytes  *int64 `json:"quota_bytes"`
-	UsedBytes   int64  `json:"used_bytes"`
-	Disabled    bool   `json:"disabled"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID          string  `json:"id"`
+	Username    string  `json:"username"`
+	DisplayName string  `json:"display_name"`
+	Email       *string `json:"email"`
+	Role        string  `json:"role"`
+	QuotaBytes  *int64  `json:"quota_bytes"`
+	UsedBytes   int64   `json:"used_bytes"`
+	Disabled    bool    `json:"disabled"`
+	CreatedAt   string  `json:"created_at"`
+	UpdatedAt   string  `json:"updated_at"`
+}
+
+// ProfilePatch updates self-service account fields; nil outer pointers leave fields unchanged.
+// A non-nil Email pointing to nil or empty string clears email to SQL NULL.
+type ProfilePatch struct {
+	DisplayName *string
+	Username    *string
+	Email       **string
 }
 
 type DirectoryEntry struct {
@@ -111,10 +128,57 @@ func (s *UserStore) BootstrapAdmin(ctx context.Context, username, password strin
 	return nil
 }
 
-func (s *UserStore) CreateUser(ctx context.Context, username, displayName, role, password string, quotaBytes *int64) (User, error) {
-	username = strings.TrimSpace(username)
+func ValidateUsername(raw string) (string, error) {
+	username := strings.TrimSpace(raw)
 	if username == "" {
-		return User{}, fmt.Errorf("%w: username is required", ErrInvalidInput)
+		return "", fmt.Errorf("%w: username is required", ErrInvalidInput)
+	}
+	if utf8.RuneCountInString(username) > maxUsernameLen {
+		return "", fmt.Errorf("%w: username must be at most %d characters", ErrInvalidInput, maxUsernameLen)
+	}
+	if strings.Contains(username, "@") {
+		return "", fmt.Errorf("%w: username cannot contain @", ErrInvalidInput)
+	}
+	for _, r := range username {
+		if unicode.IsSpace(r) {
+			return "", fmt.Errorf("%w: username cannot contain whitespace", ErrInvalidInput)
+		}
+	}
+	return username, nil
+}
+
+func ValidateEmail(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", nil
+	}
+	if len(trimmed) > maxEmailLen {
+		return "", fmt.Errorf("%w: email must be at most %d characters", ErrInvalidInput, maxEmailLen)
+	}
+	for _, r := range trimmed {
+		if unicode.IsSpace(r) {
+			return "", fmt.Errorf("%w: email cannot contain whitespace", ErrInvalidInput)
+		}
+	}
+	addr, err := mail.ParseAddress(trimmed)
+	if err != nil || addr.Address != trimmed {
+		return "", fmt.Errorf("%w: invalid email address", ErrInvalidInput)
+	}
+	at := strings.LastIndexByte(trimmed, '@')
+	if at <= 0 || at >= len(trimmed)-1 {
+		return "", fmt.Errorf("%w: invalid email address", ErrInvalidInput)
+	}
+	domain := trimmed[at+1:]
+	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return "", fmt.Errorf("%w: invalid email address", ErrInvalidInput)
+	}
+	return trimmed, nil
+}
+
+func (s *UserStore) CreateUser(ctx context.Context, username, displayName, role, password string, quotaBytes *int64) (User, error) {
+	username, err := ValidateUsername(username)
+	if err != nil {
+		return User{}, err
 	}
 	if password == "" {
 		return User{}, fmt.Errorf("%w: password is required", ErrInvalidInput)
@@ -261,7 +325,7 @@ func (s *UserStore) UpdateUser(ctx context.Context, id string, patch UserPatch) 
 	}
 	u, err := scanUser(tx.QueryRowContext(
 		ctx,
-		`SELECT id, username, display_name, role, quota_bytes, used_bytes, disabled, created_at, updated_at
+		`SELECT id, username, display_name, email, role, quota_bytes, used_bytes, disabled, created_at, updated_at
 		 FROM users WHERE id = ?`,
 		id,
 	))
@@ -272,6 +336,166 @@ func (s *UserStore) UpdateUser(ctx context.Context, id string, patch UserPatch) 
 		return User{}, fmt.Errorf("commit update user: %w", err)
 	}
 	return u, nil
+}
+
+func (s *UserStore) UpdateProfile(ctx context.Context, id string, patch ProfilePatch) (User, error) {
+	var sets []string
+	var args []any
+
+	if patch.DisplayName != nil {
+		name := strings.TrimSpace(*patch.DisplayName)
+		if name == "" {
+			return User{}, fmt.Errorf("%w: display name cannot be empty", ErrInvalidInput)
+		}
+		if utf8.RuneCountInString(name) > maxDisplayNameLen {
+			return User{}, fmt.Errorf("%w: display name must be at most %d characters", ErrInvalidInput, maxDisplayNameLen)
+		}
+		sets = append(sets, "display_name = ?")
+		args = append(args, name)
+	}
+	if patch.Username != nil {
+		username, err := ValidateUsername(*patch.Username)
+		if err != nil {
+			return User{}, err
+		}
+		sets = append(sets, "username = ?")
+		args = append(args, username)
+	}
+	if patch.Email != nil {
+		if *patch.Email == nil {
+			sets = append(sets, "email = NULL")
+		} else {
+			email, err := ValidateEmail(**patch.Email)
+			if err != nil {
+				return User{}, err
+			}
+			if email == "" {
+				sets = append(sets, "email = NULL")
+			} else {
+				sets = append(sets, "email = ?")
+				args = append(args, email)
+			}
+		}
+	}
+
+	if len(sets) == 0 {
+		return s.GetByID(ctx, id)
+	}
+
+	sets = append(sets, "updated_at = ?")
+	args = append(args, time.Now().UTC().Format(time.RFC3339), id)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return User{}, fmt.Errorf("begin update profile tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(
+		ctx,
+		"UPDATE users SET "+strings.Join(sets, ", ")+" WHERE id = ?",
+		args...,
+	)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			if strings.Contains(err.Error(), "users.email") {
+				return User{}, ErrDuplicateEmail
+			}
+			return User{}, ErrDuplicateUsername
+		}
+		return User{}, fmt.Errorf("update profile: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return User{}, fmt.Errorf("check updated profile rows: %w", err)
+	}
+	if affected == 0 {
+		return User{}, ErrNotFound
+	}
+	u, err := scanUser(tx.QueryRowContext(
+		ctx,
+		`SELECT id, username, display_name, email, role, quota_bytes, used_bytes, disabled, created_at, updated_at
+		 FROM users WHERE id = ?`,
+		id,
+	))
+	if err != nil {
+		return User{}, fmt.Errorf("read updated profile: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, fmt.Errorf("commit update profile: %w", err)
+	}
+	return u, nil
+}
+
+func (s *UserStore) VerifyUserPassword(ctx context.Context, userID, password string) (bool, error) {
+	if password == "" {
+		return false, nil
+	}
+	var kdf, saltHex, hashHex string
+	err := s.db.SQL().QueryRowContext(
+		ctx,
+		`SELECT password_kdf, password_salt, password_hash FROM users WHERE id = ?`,
+		userID,
+	).Scan(&kdf, &saltHex, &hashHex)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, ErrNotFound
+		}
+		return false, fmt.Errorf("lookup user password: %w", err)
+	}
+	return VerifyPassword(password, kdf, saltHex, hashHex), nil
+}
+
+func (s *UserStore) ChangePassword(ctx context.Context, id, newPassword, keepSessionRawToken string) error {
+	if len(newPassword) < minSelfPasswordLen {
+		return fmt.Errorf("%w: password must be at least %d characters", ErrInvalidInput, minSelfPasswordLen)
+	}
+	kdf, saltHex, hashHex, err := HashPassword(newPassword)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin change password tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(
+		ctx,
+		`UPDATE users SET password_kdf = ?, password_salt = ?, password_hash = ?, updated_at = ? WHERE id = ?`,
+		kdf, saltHex, hashHex, now, id,
+	)
+	if err != nil {
+		return fmt.Errorf("update password: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check updated password rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+
+	if strings.TrimSpace(keepSessionRawToken) != "" {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`,
+			id, hashToken(keepSessionRawToken),
+		); err != nil {
+			return fmt.Errorf("revoke other sessions: %w", err)
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+			return fmt.Errorf("revoke sessions: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit change password: %w", err)
+	}
+	return nil
 }
 
 func (s *UserStore) DeleteUser(ctx context.Context, id string) error {
@@ -289,24 +513,27 @@ func (s *UserStore) DeleteUser(ctx context.Context, id string) error {
 	return nil
 }
 
-func (s *UserStore) Authenticate(ctx context.Context, username, password string) (User, error) {
-	username = strings.TrimSpace(username)
-	if username == "" || password == "" {
+func (s *UserStore) Authenticate(ctx context.Context, identifier, password string) (User, error) {
+	identifier = strings.TrimSpace(identifier)
+	if identifier == "" || password == "" {
 		return User{}, ErrInvalidCredentials
 	}
 
 	var u User
+	var email sql.NullString
 	var quota sql.NullInt64
 	var disabled int
 	var kdf, saltHex, hashHex string
 	err := s.db.SQL().QueryRowContext(
 		ctx,
-		`SELECT id, username, display_name, role, quota_bytes, used_bytes, disabled, created_at, updated_at,
+		`SELECT id, username, display_name, email, role, quota_bytes, used_bytes, disabled, created_at, updated_at,
 		        password_kdf, password_salt, password_hash
-		 FROM users WHERE username = ?`,
-		username,
+		 FROM users
+		 WHERE username = ? COLLATE NOCASE
+		    OR (email IS NOT NULL AND email != '' AND email = ? COLLATE NOCASE)`,
+		identifier, identifier,
 	).Scan(
-		&u.ID, &u.Username, &u.DisplayName, &u.Role, &quota, &u.UsedBytes, &disabled, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.Username, &u.DisplayName, &email, &u.Role, &quota, &u.UsedBytes, &disabled, &u.CreatedAt, &u.UpdatedAt,
 		&kdf, &saltHex, &hashHex,
 	)
 	if err != nil {
@@ -324,6 +551,10 @@ func (s *UserStore) Authenticate(ctx context.Context, username, password string)
 	if u.Disabled {
 		return User{}, ErrInvalidCredentials
 	}
+	if email.Valid && email.String != "" {
+		e := email.String
+		u.Email = &e
+	}
 	if quota.Valid {
 		v := quota.Int64
 		u.QuotaBytes = &v
@@ -334,7 +565,7 @@ func (s *UserStore) Authenticate(ctx context.Context, username, password string)
 func (s *UserStore) GetByID(ctx context.Context, id string) (User, error) {
 	row := s.db.SQL().QueryRowContext(
 		ctx,
-		`SELECT id, username, display_name, role, quota_bytes, used_bytes, disabled, created_at, updated_at
+		`SELECT id, username, display_name, email, role, quota_bytes, used_bytes, disabled, created_at, updated_at
 		 FROM users WHERE id = ?`,
 		id,
 	)
@@ -351,7 +582,7 @@ func (s *UserStore) GetByID(ctx context.Context, id string) (User, error) {
 func (s *UserStore) ListAll(ctx context.Context) ([]User, error) {
 	rows, err := s.db.SQL().QueryContext(
 		ctx,
-		`SELECT id, username, display_name, role, quota_bytes, used_bytes, disabled, created_at, updated_at
+		`SELECT id, username, display_name, email, role, quota_bytes, used_bytes, disabled, created_at, updated_at
 		 FROM users ORDER BY username ASC`,
 	)
 	if err != nil {
@@ -467,12 +698,17 @@ type rowScanner interface {
 
 func scanUser(scanner rowScanner) (User, error) {
 	var u User
+	var email sql.NullString
 	var quota sql.NullInt64
 	var disabled int
-	if err := scanner.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Role, &quota, &u.UsedBytes, &disabled, &u.CreatedAt, &u.UpdatedAt); err != nil {
+	if err := scanner.Scan(&u.ID, &u.Username, &u.DisplayName, &email, &u.Role, &quota, &u.UsedBytes, &disabled, &u.CreatedAt, &u.UpdatedAt); err != nil {
 		return User{}, err
 	}
 	u.Disabled = disabled != 0
+	if email.Valid && email.String != "" {
+		e := email.String
+		u.Email = &e
+	}
 	if quota.Valid {
 		v := quota.Int64
 		u.QuotaBytes = &v

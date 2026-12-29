@@ -1,21 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  AlertCircle,
-  File as FileIcon,
-  Folder,
-  Loader2,
-  RotateCcw,
-  Trash2,
-} from "lucide-react";
+import { Loader2, RotateCcw, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { toast } from "sonner";
 import { api } from "../../lib/api";
+import { getEntryIcon } from "../../lib/fileIcons";
 import { formatBytes, formatDateTime } from "../../lib/format";
 import type { TrashItem } from "../../types";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Dialog, DialogContent } from "../ui/Dialog";
-import { Skeleton } from "../ui/Skeleton";
+import { PageHeader } from "../ui/PageHeader";
+import { TrashSkeleton } from "../ui/Skeleton";
+import { EmptyState, ErrorState } from "../ui/StateBlock";
 
 function formatPurgeCountdown(purgeAfter: string): string {
   const target = new Date(purgeAfter).getTime();
@@ -85,63 +81,44 @@ export function TrashView() {
   const items = query.data?.items ?? [];
 
   return (
-    <section className="mx-auto max-w-5xl view-enter space-y-5">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)]">
-            Sampah
-          </h1>
-          <p className="mt-1 text-sm text-[var(--fg-muted)]">
-            Item yang dihapus dapat dipulihkan sebelum jadwal penghapusan permanen.
-          </p>
-        </div>
-
-        <Button
-          variant="danger"
-          disabled={items.length === 0 || emptyMutation.isPending}
-          onClick={() => setConfirmEmpty(true)}
-          className="self-start sm:self-auto"
-        >
-          <Trash2 className="h-4 w-4" aria-hidden="true" />
-          Kosongkan Sampah
-        </Button>
-      </div>
+    <section className="w-full view-enter space-y-5">
+      <PageHeader
+        title="Sampah"
+        description="Item yang dihapus dapat dipulihkan sebelum jadwal penghapusan permanen."
+        actions={
+          <Button
+            variant="danger"
+            disabled={items.length === 0 || emptyMutation.isPending}
+            onClick={() => setConfirmEmpty(true)}
+          >
+            <Trash2 className="h-4 w-4" aria-hidden="true" />
+            Kosongkan Sampah
+          </Button>
+        }
+      />
 
       {query.isLoading ? (
-        <div className="space-y-2 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
-          <Skeleton className="h-14 w-full" />
-          <Skeleton className="h-14 w-full" />
-          <Skeleton className="h-14 w-2/3" />
-        </div>
+        <TrashSkeleton />
       ) : query.isError ? (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-          <div className="flex items-start gap-2.5 text-sm text-[var(--danger-soft-fg)]">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>
-              {query.error instanceof Error
-                ? query.error.message
-                : "Gagal memuat daftar sampah."}
-            </span>
-          </div>
-          <Button variant="secondary" onClick={() => void query.refetch()}>
-            Coba lagi
-          </Button>
-        </div>
+        <ErrorState
+          message={
+            query.error instanceof Error
+              ? query.error.message
+              : "Gagal memuat daftar sampah."
+          }
+          onRetry={() => void query.refetch()}
+        />
       ) : items.length === 0 ? (
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-6 py-12 text-center">
-          <div className="mx-auto mb-3 inline-flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--surface-elevated)] text-[var(--fg-muted)]">
-            <Trash2 className="h-5 w-5" aria-hidden="true" />
-          </div>
-          <p className="text-sm font-medium text-[var(--fg)]">Sampah kosong</p>
-          <p className="mt-1 text-sm text-[var(--fg-muted)]">
-            File atau folder yang Anda hapus akan disimpan sementara di sini.
-          </p>
-        </div>
+        <EmptyState
+          icon={<Trash2 className="h-5 w-5" aria-hidden="true" />}
+          title="Sampah kosong"
+          description="File atau folder yang Anda hapus akan disimpan sementara di sini."
+        />
       ) : (
         <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
           <ul className="divide-y divide-[var(--border)]">
             {items.map((item) => {
-              const Icon = item.kind === "dir" ? Folder : FileIcon;
+              const { Icon, colorClass } = getEntryIcon({ name: item.original_name, kind: item.kind });
               const isRestoring =
                 restoreMutation.isPending && restoreMutation.variables === item.id;
               return (
@@ -150,15 +127,8 @@ export function TrashView() {
                   className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 px-4 py-3.5 hover:bg-[var(--surface-elevated)] transition-colors"
                 >
                   <div className="flex min-w-0 items-start gap-3">
-                    <span className="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)] text-[var(--fg-muted)]">
-                      <Icon
-                        className={
-                          item.kind === "dir"
-                            ? "h-4 w-4 text-[var(--accent)]"
-                            : "h-4 w-4"
-                        }
-                        aria-hidden="true"
-                      />
+                    <span className="mt-0.5 inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)]">
+                      <Icon className={`h-4 w-4 ${colorClass}`} aria-hidden="true" />
                     </span>
                     <div className="min-w-0 space-y-1">
                       <p className="truncate text-sm font-medium text-[var(--fg)]">

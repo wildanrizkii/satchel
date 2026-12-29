@@ -1,0 +1,797 @@
+import {
+  ArrowUp,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Loader2,
+  RotateCw,
+} from "lucide-react";
+import {
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  type Ref,
+} from "react";
+import { Button } from "./Button";
+import { Checkbox } from "./Checkbox";
+import styles from "./tree-table.module.css";
+
+export interface TreeTableRow<T> {
+  id: string;
+  data: T;
+  /** Nested rows. Leave undefined and set hasChildren to load them on first expand with loadChildren. */
+  children?: TreeTableRow<T>[];
+  /** Marks a row whose children are not loaded yet. */
+  hasChildren?: boolean;
+}
+
+export interface TreeTableCellContext<T> {
+  row: TreeTableRow<T>;
+  /** One for top level rows. */
+  depth: number;
+  expanded: boolean;
+}
+
+export interface TreeTableColumn<T> {
+  id: string;
+  header: string;
+  cell: (data: T, context: TreeTableCellContext<T>) => ReactNode;
+  /** Makes the column sortable. Siblings are sorted within their parent, so the hierarchy never breaks. */
+  sortValue?: (data: T) => string | number;
+  /** A grid track, such as "120px" or "minmax(0, 2fr)". Defaults to "minmax(0, 1fr)". */
+  width?: string;
+  align?: "start" | "end";
+  /** Hides the column while the table is narrower than this many px. */
+  hideBelow?: number;
+}
+
+export interface TreeTableSort {
+  columnId: string;
+  direction: "ascending" | "descending";
+}
+
+export interface TreeTableProps<T> {
+  rows: TreeTableRow<T>[];
+  columns: TreeTableColumn<T>[];
+  /** Accessible name of the table. */
+  label: string;
+  expanded?: string[];
+  defaultExpanded?: string[];
+  onExpandedChange?: (ids: string[]) => void;
+  /** Adds a checkbox column. Checking a parent checks everything under it. */
+  selectable?: boolean;
+  selected?: string[];
+  defaultSelected?: string[];
+  onSelectedChange?: (ids: string[]) => void;
+  sort?: TreeTableSort | null;
+  defaultSort?: TreeTableSort | null;
+  onSortChange?: (sort: TreeTableSort | null) => void;
+  /** Loads the children of a row with hasChildren the first time it expands. A rejected promise shows a retry row. */
+  loadChildren?: (row: TreeTableRow<T>) => Promise<TreeTableRow<T>[]>;
+  /** Names a row for its checkbox, such as the file or team name. */
+  rowLabel?: (data: T) => string;
+  /** Called when a row without children is clicked or gets Enter. Parent rows toggle instead. */
+  onRowActivate?: (row: TreeTableRow<T>) => void;
+  /** Caps the height; the header stays pinned while the body scrolls. */
+  maxHeight?: number | string;
+  emptyState?: ReactNode;
+  className?: string;
+  ref?: Ref<HTMLDivElement>;
+}
+
+type Line =
+  | {
+      kind: "row";
+      key: string;
+      row: TreeTableRow<unknown>;
+      depth: number;
+      parentId: string | null;
+      ancestors: string[];
+      position: number;
+      size: number;
+      expandable: boolean;
+      expanded: boolean;
+    }
+  | {
+      kind: "loading" | "error";
+      key: string;
+      parentId: string;
+      depth: number;
+      ancestors: string[];
+      position: number;
+      size: number;
+    };
+
+const ROW = 44;
+const CHEVRON = 24;
+const cx = (...names: (string | false | undefined)[]) => names.filter(Boolean).join(" ");
+
+function useControllable<V>(value: V | undefined, initial: V, onChange?: (next: V) => void) {
+  const [inner, setInner] = useState(initial);
+  const current = value !== undefined ? value : inner;
+  const set = (next: V) => {
+    if (value === undefined) setInner(next);
+    onChange?.(next);
+  };
+  return [current, set] as const;
+}
+
+/** Ids of every expandable row whose children are known, for expand all. */
+export function collectExpandableIds<T>(
+  rows: TreeTableRow<T>[],
+  loaded?: Record<string, TreeTableRow<T>[]>,
+): string[] {
+  return rows.flatMap((row) => {
+    const kids = row.children ?? loaded?.[row.id];
+    return kids?.length ? [row.id, ...collectExpandableIds(kids, loaded)] : [];
+  });
+}
+
+export function TreeTable<T>({
+  rows,
+  columns,
+  label,
+  expanded: expandedProp,
+  defaultExpanded = [],
+  onExpandedChange,
+  selectable = false,
+  selected: selectedProp,
+  defaultSelected = [],
+  onSelectedChange,
+  sort: sortProp,
+  defaultSort = null,
+  onSortChange,
+  loadChildren,
+  rowLabel,
+  onRowActivate,
+  maxHeight,
+  emptyState,
+  className,
+  ref,
+}: TreeTableProps<T>) {
+  const uid = useId().replace(/[^a-zA-Z0-9-]/g, "");
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const rowRefs = useRef(new Map<string, HTMLDivElement>());
+  const [expandedList, setExpandedList] = useControllable(
+    expandedProp,
+    defaultExpanded,
+    onExpandedChange,
+  );
+  const [selectedList, setSelectedList] = useControllable(
+    selectedProp,
+    defaultSelected,
+    onSelectedChange,
+  );
+  const [sort, setSort] = useControllable<TreeTableSort | null>(
+    sortProp,
+    defaultSort,
+    onSortChange,
+  );
+  const [loaded, setLoaded] = useState<Record<string, TreeTableRow<T>[]>>({});
+  const [status, setStatus] = useState<Record<string, "loading" | "error">>({});
+  const [focusId, setFocusId] = useState<string | null>(null);
+  const [hoverId, setHoverId] = useState<string | null>(null);
+  const [width, setWidth] = useState<number | null>(null);
+  const [live, setLive] = useState("");
+  const expanded = useMemo(() => new Set(expandedList), [expandedList]);
+  const selected = useMemo(() => new Set(selectedList), [selectedList]);
+
+  const kidsOf = (row: TreeTableRow<T>) => row.children ?? loaded[row.id];
+  const canExpand = (row: TreeTableRow<T>) =>
+    Boolean(kidsOf(row)?.length) || Boolean(row.hasChildren && loadChildren && !kidsOf(row));
+
+  useLayoutEffect(() => {
+    const node = rootRef.current;
+    if (!node) return;
+    const observer = new ResizeObserver(() => setWidth(node.offsetWidth));
+    observer.observe(node);
+    setWidth(node.offsetWidth);
+    return () => observer.disconnect();
+  }, []);
+
+  const shown = columns.filter(
+    (column) => width === null || !column.hideBelow || width >= column.hideBelow,
+  );
+  const template = [
+    selectable ? "44px" : "",
+    ...shown.map((column) => column.width ?? "minmax(0, 1fr)"),
+  ]
+    .filter(Boolean)
+    .join(" ");
+
+  const sortColumn = sort
+    ? columns.find((column) => column.id === sort.columnId && column.sortValue)
+    : undefined;
+  const order = (list: TreeTableRow<T>[]) => {
+    if (!sortColumn?.sortValue || !sort) return list;
+    const value = sortColumn.sortValue;
+    const sign = sort.direction === "ascending" ? 1 : -1;
+    return [...list].sort((a, b) => {
+      const x = value(a.data);
+      const y = value(b.data);
+      return (
+        sign *
+        (typeof x === "number" && typeof y === "number"
+          ? x - y
+          : String(x).localeCompare(String(y), "id-ID", { numeric: true }))
+      );
+    });
+  };
+
+  const lines: Line[] = [];
+  const walk = (
+    list: TreeTableRow<T>[],
+    depth: number,
+    parentId: string | null,
+    ancestors: string[],
+  ) => {
+    const sorted = order(list);
+    sorted.forEach((row, index) => {
+      const open = expanded.has(row.id);
+      const expandable = canExpand(row);
+      lines.push({
+        kind: "row",
+        key: row.id,
+        row: row as TreeTableRow<unknown>,
+        depth,
+        parentId,
+        ancestors,
+        position: index + 1,
+        size: sorted.length,
+        expandable,
+        expanded: open && expandable,
+      });
+      if (!open || !expandable) return;
+      const kids = kidsOf(row);
+      const next = [...ancestors, row.id];
+      if (kids) {
+        walk(kids, depth + 1, row.id, next);
+      } else {
+        lines.push({
+          kind: status[row.id] === "error" ? "error" : "loading",
+          key: `${row.id}:pending`,
+          parentId: row.id,
+          depth: depth + 1,
+          ancestors: next,
+          position: 1,
+          size: 1,
+        });
+      }
+    });
+  };
+  walk(rows, 1, null, []);
+  const rowLines = lines.filter(
+    (line): line is Extract<Line, { kind: "row" }> => line.kind === "row",
+  );
+  const byId = new Map(rowLines.map((line) => [line.key, line]));
+
+  const index = useMemo(() => {
+    const parent = new Map<string, string | null>();
+    const children = new Map<string, string[]>();
+    const all: string[] = [];
+    const visit = (list: TreeTableRow<T>[], parentId: string | null) =>
+      list.forEach((row) => {
+        parent.set(row.id, parentId);
+        all.push(row.id);
+        const kids = row.children ?? loaded[row.id];
+        if (kids?.length) {
+          children.set(
+            row.id,
+            kids.map((kid) => kid.id),
+          );
+          visit(kids, row.id);
+        }
+      });
+    visit(rows, null);
+    return { parent, children, all };
+  }, [loaded, rows]);
+
+  const mixed = useMemo(() => {
+    const some = new Set<string>();
+    const visit = (id: string): boolean => {
+      const kids = index.children.get(id);
+      let any = selected.has(id);
+      kids?.forEach((kid) => {
+        if (visit(kid)) any = true;
+      });
+      if (any && !selected.has(id)) some.add(id);
+      return any;
+    };
+    rows.forEach((row) => visit(row.id));
+    return some;
+  }, [index, rows, selected]);
+
+  function normalize(next: Set<string>) {
+    const settle = (id: string): boolean => {
+      const kids = index.children.get(id);
+      if (!kids) return next.has(id);
+      const states = kids.map(settle);
+      if (states.every(Boolean)) next.add(id);
+      else next.delete(id);
+      return next.has(id);
+    };
+    rows.forEach((row) => settle(row.id));
+    return next;
+  }
+
+  function descendants(id: string): string[] {
+    return (index.children.get(id) ?? []).flatMap((kid) => [kid, ...descendants(kid)]);
+  }
+
+  function toggleSelect(id: string, on = !selected.has(id)) {
+    const next = new Set(selected);
+    [id, ...descendants(id)].forEach((member) => (on ? next.add(member) : next.delete(member)));
+    setSelectedList([...normalize(next)]);
+  }
+
+  const allOn = rows.length > 0 && rows.every((row) => selected.has(row.id));
+  const someOn = !allOn && index.all.some((id) => selected.has(id));
+  function toggleAll() {
+    setSelectedList(allOn ? [] : [...normalize(new Set(index.all))]);
+    setLive(allOn ? "Pilihan dibersihkan" : "Semua baris dipilih");
+  }
+
+  function fetchChildren(row: TreeTableRow<T>) {
+    if (!loadChildren || status[row.id] === "loading") return;
+    setStatus((current) => ({ ...current, [row.id]: "loading" }));
+    setLive("Memuat");
+    loadChildren(row).then(
+      (kids) => {
+        setLoaded((current) => ({ ...current, [row.id]: kids }));
+        setStatus((current) => {
+          const next = { ...current };
+          delete next[row.id];
+          return next;
+        });
+        setLive(`${kids.length} item dimuat`);
+        if (selectedRef.current.has(row.id) && kids.length > 0) {
+          const add = (list: TreeTableRow<T>[]): string[] =>
+            list.flatMap((kid) => [kid.id, ...(kid.children ? add(kid.children) : [])]);
+          selectRef.current([...new Set([...selectedRef.current, ...add(kids)])]);
+        }
+      },
+      () => {
+        setStatus((current) => ({ ...current, [row.id]: "error" }));
+        setLive("Gagal memuat item");
+      },
+    );
+  }
+
+  const selectedRef = useRef(selected);
+  const selectRef = useRef(setSelectedList);
+  const fetchRef = useRef(fetchChildren);
+  const byIdRef = useRef(byId);
+  useEffect(() => {
+    selectedRef.current = selected;
+    selectRef.current = setSelectedList;
+    fetchRef.current = fetchChildren;
+    byIdRef.current = byId;
+  });
+
+  const waiting = lines
+    .filter((line) => line.kind === "loading" && !status[line.parentId])
+    .map((line) => line.parentId)
+    .join(" ");
+  useEffect(() => {
+    if (!waiting) return;
+    waiting.split(" ").forEach((id) => {
+      const line = byIdRef.current.get(id);
+      if (line) fetchRef.current(line.row as TreeTableRow<T>);
+    });
+  }, [waiting]);
+
+  function setOpen(row: TreeTableRow<T>, open: boolean) {
+    if (open === expanded.has(row.id)) return;
+    const next = new Set(expanded);
+    if (open) next.add(row.id);
+    else next.delete(row.id);
+    setExpandedList([...next]);
+    if (open && !kidsOf(row) && row.hasChildren) fetchChildren(row);
+  }
+
+  const expandable = collectExpandableIds(rows, loaded);
+  const everyOpen = expandable.length > 0 && expandable.every((id) => expanded.has(id));
+  function toggleEverything() {
+    setExpandedList(everyOpen ? [] : [...new Set([...expandedList, ...expandable])]);
+    setLive(everyOpen ? "Semua folder ditutup" : "Semua folder dibuka");
+  }
+
+  function cycleSort(column: TreeTableColumn<T>) {
+    const next: TreeTableSort | null =
+      sort?.columnId !== column.id
+        ? { columnId: column.id, direction: "ascending" }
+        : sort.direction === "ascending"
+          ? { columnId: column.id, direction: "descending" }
+          : null;
+    setSort(next);
+    setLive(
+      next
+        ? `Diurutkan menurut ${column.header.toLowerCase()}, ${next.direction === "ascending" ? "menaik" : "menurun"}`
+        : "Urutan dibersihkan",
+    );
+  }
+
+  const current = focusId && byId.has(focusId) ? focusId : null;
+  const fallback =
+    focusId && !current
+      ? (() => {
+          let id: string | null | undefined = focusId;
+          while (id && !byId.has(id)) id = index.parent.get(id);
+          return id ?? rowLines[0]?.key ?? null;
+        })()
+      : null;
+  const tabId = current ?? fallback ?? rowLines[0]?.key ?? null;
+  useEffect(() => {
+    if (!fallback || !rootRef.current?.contains(document.activeElement)) return;
+    setFocusId(fallback);
+    rowRefs.current.get(fallback)?.focus({ preventScroll: true });
+  }, [fallback]);
+
+  function focusRow(id: string | undefined) {
+    if (!id) return;
+    setFocusId(id);
+    const node = rowRefs.current.get(id);
+    node?.focus({ preventScroll: true });
+    node?.scrollIntoView({ block: "nearest" });
+  }
+
+  function onRowKey(
+    event: ReactKeyboardEvent<HTMLDivElement>,
+    line: Extract<Line, { kind: "row" }>,
+  ) {
+    if (event.target !== event.currentTarget) return;
+    const at = rowLines.indexOf(line);
+    const row = line.row as TreeTableRow<T>;
+    const go = (to: number) => {
+      event.preventDefault();
+      focusRow(rowLines[Math.max(0, Math.min(rowLines.length - 1, to))]?.key);
+    };
+    switch (event.key) {
+      case "ArrowDown":
+        return go(at + 1);
+      case "ArrowUp":
+        return go(at - 1);
+      case "Home":
+        return go(0);
+      case "End":
+        return go(rowLines.length - 1);
+      case "PageDown":
+        return go(at + 10);
+      case "PageUp":
+        return go(at - 10);
+      case "ArrowRight":
+        event.preventDefault();
+        if (line.expandable && !line.expanded) setOpen(row, true);
+        else if (line.expanded)
+          focusRow(rowLines[at + 1]?.parentId === line.key ? rowLines[at + 1]!.key : undefined);
+        return;
+      case "ArrowLeft":
+        event.preventDefault();
+        if (line.expanded) setOpen(row, false);
+        else if (line.parentId) focusRow(line.parentId);
+        return;
+      case "*": {
+        event.preventDefault();
+        const siblings = rowLines
+          .filter((other) => other.parentId === line.parentId && other.expandable)
+          .map((other) => other.row as TreeTableRow<T>);
+        setExpandedList([...new Set([...expandedList, ...siblings.map((sibling) => sibling.id)])]);
+        siblings.forEach((sibling) => {
+          if (!kidsOf(sibling) && sibling.hasChildren) fetchChildren(sibling);
+        });
+        return;
+      }
+      case " ":
+        if (!selectable) return;
+        event.preventDefault();
+        toggleSelect(line.key);
+        return;
+      case "Enter":
+        event.preventDefault();
+        if (status[line.key] === "error") fetchChildren(row);
+        else if (line.expandable) setOpen(row, !line.expanded);
+        else onRowActivate?.(row);
+        return;
+      case "a":
+        if (selectable && (event.metaKey || event.ctrlKey)) {
+          event.preventDefault();
+          toggleAll();
+        }
+        return;
+    }
+  }
+
+  const active = hoverId ?? current;
+  const activeBranch = active
+    ? byId.get(active)?.expanded
+      ? active
+      : byId.get(active)?.parentId
+    : null;
+  const indent = width !== null && width < 360 ? 12 : 20;
+  const style = {
+    "--tt-columns": template,
+    "--tt-row": `${ROW}px`,
+    "--tt-indent": `${indent}px`,
+    "--tt-chevron": `${CHEVRON}px`,
+    "--tt-max":
+      maxHeight === undefined
+        ? "none"
+        : typeof maxHeight === "number"
+          ? `${maxHeight}px`
+          : maxHeight,
+  } as CSSProperties;
+  const [treeColumn, ...restColumns] = shown;
+
+  const guides = (ancestors: string[], depth: number) =>
+    ancestors.slice(0, depth - 1).map((id, level) => (
+      <span
+        key={id}
+        className={styles.guide}
+        data-active={id === activeBranch || undefined}
+        style={{ left: level * indent + CHEVRON / 2 }}
+        aria-hidden="true"
+      />
+    ));
+
+  return (
+    <div
+      ref={(node) => {
+        rootRef.current = node;
+        if (typeof ref === "function") ref(node);
+        else if (ref) ref.current = node;
+      }}
+      className={cx(styles.root, className)}
+      style={style}
+    >
+      <div className={styles.scroller}>
+        <div
+          role="treegrid"
+          aria-label={label}
+          aria-multiselectable={selectable || undefined}
+          aria-rowcount={rowLines.length + 1}
+          className={styles.grid}
+        >
+          <div role="row" className={styles.header}>
+            {selectable && (
+              <div role="columnheader" className={styles.checkCell}>
+                <Checkbox
+                  aria-label={allOn ? "Hapus pilihan semua baris" : "Pilih semua baris"}
+                  tabIndex={-1}
+                  checked={allOn ? true : someOn ? "indeterminate" : false}
+                  onCheckedChange={toggleAll}
+                />
+              </div>
+            )}
+            {shown.map((column) => {
+              const sorted = sort?.columnId === column.id ? sort.direction : undefined;
+              return (
+                <div
+                  key={column.id}
+                  role="columnheader"
+                  aria-sort={column.sortValue ? sorted ?? "none" : undefined}
+                  className={styles.headerCell}
+                  data-align={column.align}
+                  data-tree={column === treeColumn || undefined}
+                >
+                  {column === treeColumn && expandable.length === 0 && (
+                    <span className={styles.leaf} aria-hidden="true" />
+                  )}
+                  {column === treeColumn && expandable.length > 0 && (
+                    <button
+                      type="button"
+                      className={styles.expandAll}
+                      onClick={toggleEverything}
+                      aria-label={everyOpen ? "Tutup semua folder" : "Buka semua folder"}
+                      title={everyOpen ? "Tutup semua folder" : "Buka semua folder"}
+                    >
+                      {everyOpen ? (
+                        <ChevronsDownUp className="h-4 w-4" aria-hidden="true" />
+                      ) : (
+                        <ChevronsUpDown className="h-4 w-4" aria-hidden="true" />
+                      )}
+                    </button>
+                  )}
+                  {column.sortValue ? (
+                    <button
+                      type="button"
+                      className={styles.sort}
+                      data-sorted={sorted ? "" : undefined}
+                      onClick={() => cycleSort(column)}
+                    >
+                      <span className={styles.headerLabel}>{column.header}</span>
+                      <span
+                        className={styles.sortIcon}
+                        data-dir={sorted}
+                        aria-hidden="true"
+                      >
+                        <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      </span>
+                    </button>
+                  ) : (
+                    <span className={styles.headerLabel}>{column.header}</span>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {rowLines.length === 0 && (
+            <div role="row" className={styles.empty}>
+              <div role="gridcell">{emptyState ?? "Tidak ada data"}</div>
+            </div>
+          )}
+
+          {lines.map((line) => {
+            if (line.kind !== "row") {
+              const parent = byId.get(line.parentId);
+              return (
+                <div
+                  key={line.key}
+                  role="row"
+                  aria-level={line.depth}
+                  className={cx(styles.row, styles.rowEnter)}
+                  data-pending={line.kind}
+                >
+                  {selectable && <div role="gridcell" className={styles.checkCell} />}
+                  <div
+                    role="gridcell"
+                    className={styles.treeCell}
+                    aria-colspan={restColumns.length + 1}
+                    style={{
+                      gridColumnEnd: `span ${restColumns.length + 1}`,
+                      paddingLeft: (line.depth - 1) * indent,
+                    }}
+                  >
+                    {guides(line.ancestors, line.depth)}
+                    {line.kind === "loading" ? (
+                      <span className={styles.pending}>
+                        <Loader2 className={cx("h-4 w-4", styles.spin)} aria-hidden="true" />
+                        Memuat...
+                      </span>
+                    ) : (
+                      <span className={styles.pending} data-tone="danger">
+                        Gagal memuat
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className={styles.retry}
+                          onClick={() => parent && fetchChildren(parent.row as TreeTableRow<T>)}
+                        >
+                          <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
+                          Coba lagi
+                        </Button>
+                      </span>
+                    )}
+                  </div>
+                </div>
+              );
+            }
+
+            const row = line.row as TreeTableRow<T>;
+            const context: TreeTableCellContext<T> = {
+              row,
+              depth: line.depth,
+              expanded: line.expanded,
+            };
+            const checked = selected.has(line.key)
+              ? true
+              : mixed.has(line.key)
+                ? ("indeterminate" as const)
+                : false;
+            const loading = status[line.key] === "loading";
+
+            return (
+              <div
+                key={line.key}
+                ref={(node) => {
+                  if (node) rowRefs.current.set(line.key, node);
+                  else rowRefs.current.delete(line.key);
+                }}
+                role="row"
+                aria-level={line.depth}
+                aria-posinset={line.position}
+                aria-setsize={line.size}
+                aria-expanded={line.expandable ? line.expanded : undefined}
+                aria-selected={selectable ? checked === true : undefined}
+                aria-busy={loading || undefined}
+                tabIndex={tabId === line.key ? 0 : -1}
+                className={cx(styles.row, line.depth > 1 && styles.rowEnter)}
+                data-selected={checked === true || undefined}
+                data-expandable={line.expandable || undefined}
+                onFocus={(event) => {
+                  if (event.target === event.currentTarget) setFocusId(line.key);
+                }}
+                onPointerEnter={() => setHoverId(line.key)}
+                onPointerLeave={() => setHoverId((id) => (id === line.key ? null : id))}
+                onClick={() => {
+                  setFocusId(line.key);
+                  if (line.expandable) setOpen(row, !line.expanded);
+                  else onRowActivate?.(row);
+                }}
+                onKeyDown={(event) => onRowKey(event, line)}
+              >
+                {selectable && (
+                  <div
+                    role="gridcell"
+                    className={styles.checkCell}
+                    onClick={(event) => event.stopPropagation()}
+                  >
+                    <Checkbox
+                      aria-label={
+                        rowLabel
+                          ? `Pilih ${rowLabel(row.data)}`
+                          : `Pilih baris ${line.position} dari ${line.size}`
+                      }
+                      tabIndex={-1}
+                      checked={checked}
+                      onCheckedChange={() => toggleSelect(line.key)}
+                    />
+                  </div>
+                )}
+                {treeColumn && (
+                  <div
+                    role="gridcell"
+                    className={styles.treeCell}
+                    style={{ paddingLeft: (line.depth - 1) * indent }}
+                    data-align={treeColumn.align}
+                  >
+                    {guides(line.ancestors, line.depth)}
+                    {line.expandable ? (
+                      <button
+                        type="button"
+                        tabIndex={-1}
+                        aria-hidden="true"
+                        className={styles.chevron}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setFocusId(line.key);
+                          setOpen(row, !line.expanded);
+                        }}
+                      >
+                        {loading ? (
+                          <Loader2 className={cx("h-4 w-4", styles.spin)} aria-hidden="true" />
+                        ) : (
+                          <span
+                            className={styles.glyph}
+                            data-expanded={line.expanded || undefined}
+                          >
+                            <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                          </span>
+                        )}
+                      </button>
+                    ) : (
+                      <span className={styles.leaf} aria-hidden="true" />
+                    )}
+                    <span className={styles.treeContent}>{treeColumn.cell(row.data, context)}</span>
+                  </div>
+                )}
+                {restColumns.map((column) => (
+                  <div
+                    key={column.id}
+                    role="gridcell"
+                    className={styles.cell}
+                    data-align={column.align}
+                  >
+                    {column.cell(row.data, context)}
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+      <p id={`${uid}-live`} className={styles.srOnly} aria-live="polite">
+        {live}
+      </p>
+    </div>
+  );
+}
+
+export default TreeTable;

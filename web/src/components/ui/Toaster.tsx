@@ -1,32 +1,49 @@
-import { AlertCircle, AlertTriangle, CheckCircle2, Info } from "lucide-react";
-import { Toaster as SonnerToaster } from "sonner";
+import { Ban, CheckCheck, Info, Loader2, TriangleAlert, X } from "lucide-react";
+import { Toaster as SonnerToaster, type ToasterProps } from "sonner";
 
-interface ToasterProps {
-  theme: "light" | "dark";
+interface SatchelToasterProps extends Omit<ToasterProps, "theme"> {
+  theme?: "light" | "dark";
 }
 
-export function Toaster({ theme }: ToasterProps) {
+export function Toaster({
+  theme,
+  closeButton = true,
+  position = "top-center",
+  duration = 4000,
+  ...props
+}: SatchelToasterProps) {
   return (
     <SonnerToaster
       theme={theme}
-      position="bottom-right"
-      closeButton
-      duration={4000}
+      position={position}
+      closeButton={closeButton}
+      duration={duration}
+      className="toaster group"
       icons={{
-        success: <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />,
-        error: <AlertCircle className="h-4 w-4 shrink-0" aria-hidden="true" />,
-        warning: <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />,
-        info: <Info className="h-4 w-4 shrink-0" aria-hidden="true" />,
+        success: <CheckCheck aria-hidden="true" className="h-4 w-4" />,
+        info: <Info aria-hidden="true" className="h-4 w-4" />,
+        warning: <TriangleAlert aria-hidden="true" className="h-4 w-4" />,
+        error: <Ban aria-hidden="true" className="h-4 w-4" />,
+        loading: <Loader2 aria-hidden="true" className="h-4 w-4 animate-spin" />,
+        close: <X aria-hidden="true" className="h-4 w-4" />,
       }}
       toastOptions={{
         classNames: {
           toast: "satchel-toast",
-          success: "satchel-toast-success",
-          error: "satchel-toast-error",
-          warning: "satchel-toast-warning",
+          content: "satchel-toast-content",
+          title: "satchel-toast-title",
+          description: "satchel-toast-description",
+          icon: "satchel-toast-icon",
+          closeButton: "satchel-toast-close",
+          default: "satchel-toast-default",
           info: "satchel-toast-info",
+          success: "satchel-toast-success",
+          warning: "satchel-toast-warning",
+          error: "satchel-toast-error",
+          loading: "satchel-toast-loading",
         },
       }}
+      {...props}
     />
   );
 }

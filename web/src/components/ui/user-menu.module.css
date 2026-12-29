@@ -1,0 +1,358 @@
+.root {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  padding: 0.25rem;
+  border-radius: 9999px;
+  color: var(--fg);
+  background: transparent;
+  border: 1px solid transparent;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+@media (min-width: 640px) {
+  .trigger {
+    min-height: 36px;
+    padding: 0.1875rem 0.25rem;
+  }
+
+  .trigger[data-name] {
+    padding-inline-start: 0.25rem;
+    padding-inline-end: 0.5rem;
+  }
+}
+
+.trigger:hover {
+  background-color: var(--surface-elevated);
+}
+
+.trigger[data-state="open"] {
+  background-color: var(--surface-elevated);
+  border-color: var(--border);
+}
+
+.triggerName {
+  display: none;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--fg);
+}
+
+.chevron {
+  display: none;
+  color: var(--fg-muted);
+  transition: transform 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.trigger[data-state="open"] .chevron {
+  transform: rotate(180deg);
+}
+
+@media (min-width: 640px) {
+  .triggerName,
+  .chevron {
+    display: inline-flex;
+  }
+}
+
+.panel {
+  position: fixed;
+  z-index: 80;
+  width: 272px;
+  max-width: calc(100vw - 24px);
+  border-radius: 0.875rem;
+  border: 1px solid var(--border);
+  background-color: var(--surface);
+  color: var(--fg);
+  box-shadow: var(--shadow-dialog);
+  transform-origin: var(--origin-x, 100%) var(--origin-y, 0);
+  animation: umPanelIn 150ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  overflow: hidden;
+}
+
+.panel:focus {
+  outline: none;
+}
+
+@keyframes umPanelIn {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 79;
+  background-color: rgb(0 0 0 / 0.45);
+  animation: umFadeIn 150ms ease backwards;
+}
+
+@keyframes umFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.sheet {
+  inset: auto 0 0 0;
+  width: 100%;
+  max-width: 100%;
+  border-radius: 1.125rem 1.125rem 0 0;
+  border-bottom: 0;
+  padding-bottom: max(0.75rem, env(safe-area-inset-bottom));
+  transform-origin: bottom center;
+  animation: umSheetIn 200ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+
+@keyframes umSheetIn {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+.handle {
+  display: block;
+  width: 36px;
+  height: 4px;
+  border-radius: 9999px;
+  background-color: var(--border-strong);
+  opacity: 0.45;
+  margin: 0.5rem auto 0.125rem;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.875rem 0.875rem 0.75rem;
+}
+
+.identity {
+  min-width: 0;
+  flex: 1;
+}
+
+.nameRow {
+  display: flex;
+  align-items: center;
+  gap: 0.375rem;
+  min-width: 0;
+}
+
+.name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.875rem;
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.sub {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.75rem;
+  color: var(--fg-muted);
+  margin-top: 1px;
+}
+
+.list {
+  position: relative;
+  padding: 0 0.375rem 0.375rem;
+}
+
+.highlight {
+  position: absolute;
+  left: 0.375rem;
+  right: 0.375rem;
+  top: 0;
+  border-radius: 0.5rem;
+  background-color: var(--surface-elevated);
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 110ms ease;
+}
+
+.highlight[data-glide="true"] {
+  transition: transform 150ms cubic-bezier(0.22, 1, 0.36, 1), height 150ms cubic-bezier(0.22, 1, 0.36, 1), opacity 110ms ease;
+}
+
+.highlight[data-tone="danger"] {
+  background-color: var(--danger-soft);
+}
+
+.separator {
+  height: 1px;
+  background-color: var(--border);
+  margin: 0.375rem 0.25rem;
+}
+
+.item,
+.row {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 0.625rem;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 0.5rem;
+  border-radius: 0.5rem;
+  font-size: 0.875rem;
+  color: var(--fg);
+  background: transparent;
+  text-align: left;
+}
+
+@media (min-width: 640px) {
+  .item,
+  .row {
+    min-height: 36px;
+    font-size: 0.8125rem;
+  }
+}
+
+.item:focus {
+  outline: none;
+}
+
+.item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.item[data-tone="danger"] {
+  color: var(--danger-soft-fg);
+}
+
+.item:disabled {
+  opacity: 0.6;
+}
+
+.icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex-shrink: 0;
+  color: var(--fg-muted);
+}
+
+.item[data-tone="danger"] .icon {
+  color: var(--danger-soft-fg);
+}
+
+.itemLabel,
+.rowLabel {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.segments {
+  position: relative;
+  display: grid;
+  grid-template-columns: repeat(var(--count, 3), 1fr);
+  align-items: center;
+  padding: 2px;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background-color: var(--bg);
+}
+
+.thumb {
+  position: absolute;
+  top: 2px;
+  bottom: 2px;
+  left: 2px;
+  width: calc((100% - 4px) / var(--count, 3));
+  border-radius: 0.375rem;
+  background-color: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgb(0 0 0 / 0.08);
+  transform: translateX(calc(var(--index, 0) * 100%));
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.segment {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 30px;
+  min-height: 28px;
+  border-radius: 0.375rem;
+  color: var(--fg-muted);
+  transition: color 140ms ease;
+}
+
+@media (max-width: 639px) {
+  .segment {
+    min-width: 36px;
+    min-height: 32px;
+  }
+}
+
+.segment[aria-checked="true"] {
+  color: var(--fg);
+}
+
+.segment:hover {
+  color: var(--fg);
+}
+
+.spinner {
+  animation: umSpin 750ms linear infinite;
+}
+
+@keyframes umSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .panel,
+  .scrim,
+  .sheet,
+  .spinner {
+    animation: none;
+  }
+
+  .chevron,
+  .thumb,
+  .highlight,
+  .trigger {
+    transition: none;
+  }
+}

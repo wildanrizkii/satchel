@@ -1,19 +1,25 @@
 import type {
+  ActiveSessionInfo,
   AdminSettings,
   AuditListResponse,
   AuthSession,
+  ChangePasswordInput,
   CreateShareInput,
   CreateUserInput,
   DirectoryEntry,
+  FileEntry,
   FileListResponse,
   FileSearchResponse,
   PublicShareInfo,
   RecalculateResult,
+  RecentFileEntry,
   Share,
   SharedWithMeItem,
   SortDirection,
   SortField,
+  StorageSummary,
   TrashItem,
+  UpdateProfileInput,
   UpdateShareInput,
   UpdateUserInput,
   UploadCompleteResponse,
@@ -120,6 +126,31 @@ export const api = {
       skipUnauthorizedHandler: true,
     });
   },
+  updateProfile(input: UpdateProfileInput) {
+    return request<AuthSession>("/api/auth/profile", {
+      method: "PATCH",
+      json: input,
+    });
+  },
+  changePassword(input: ChangePasswordInput) {
+    return request<{ ok: boolean }>("/api/auth/password", {
+      method: "POST",
+      json: input,
+    });
+  },
+  listSessions() {
+    return request<{ sessions: ActiveSessionInfo[] }>("/api/auth/sessions");
+  },
+  revokeSession(id: string) {
+    return request<{ ok: boolean }>(`/api/auth/sessions/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
+  revokeOtherSessions() {
+    return request<{ removed: number }>("/api/auth/sessions/revoke-others", {
+      method: "POST",
+    });
+  },
   searchDirectory(q: string) {
     return request<{ users: DirectoryEntry[] }>(`/api/users/directory${buildQuery({ q })}`);
   },
@@ -196,6 +227,30 @@ export const api = {
   },
   getFilePreviewUrl(path: string, asText = false) {
     return `/api/files/preview${buildQuery({ path, as: asText ? "text" : undefined })}`;
+  },
+  getFileThumbUrl(path: string) {
+    return `/api/files/thumb${buildQuery({ path })}`;
+  },
+  getFileHash(path: string, signal?: AbortSignal) {
+    return request<{ path: string; sha256: string; size: number }>(
+      `/api/files/hash${buildQuery({ path })}`,
+      { signal },
+    );
+  },
+  listStarred() {
+    return request<{ entries: FileEntry[] }>("/api/files/starred");
+  },
+  setStarred(path: string, starred: boolean) {
+    return request<{ path: string; starred: boolean }>("/api/files/star", {
+      method: "POST",
+      json: { path, starred },
+    });
+  },
+  listRecent() {
+    return request<{ entries: RecentFileEntry[] }>("/api/files/recent");
+  },
+  getStorageSummary() {
+    return request<StorageSummary>("/api/storage/summary");
   },
 
   // Drive uploads
@@ -406,10 +461,11 @@ export const api = {
       json: input,
     });
   },
-  adminDeleteUser(id: string) {
-    return request<{ ok: boolean }>(`/api/admin/users/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
+  adminDeleteUser(id: string, deleteFiles = false) {
+    return request<{ ok: boolean; files_deleted?: boolean }>(
+      `/api/admin/users/${encodeURIComponent(id)}${deleteFiles ? "?delete_files=1" : ""}`,
+      { method: "DELETE" },
+    );
   },
   adminRecalculateStorage() {
     return request<{ results: RecalculateResult[] }>("/api/admin/storage/recalculate", {

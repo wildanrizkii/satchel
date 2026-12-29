@@ -1,25 +1,68 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle } from "lucide-react";
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { toast } from "sonner";
 import { NewFolderDialog } from "./components/features/FileContextModals";
 import { UploadTray } from "./components/features/UploadTray";
 import { AppShell, type AppRouteKey } from "./components/layout/AppShell";
 import { Button } from "./components/ui/Button";
-import { Skeleton } from "./components/ui/Skeleton";
+import {
+  AdminUsersSkeleton,
+  FileListSkeleton,
+  SessionSkeleton,
+  SharedByMeSkeleton,
+  SharedWithMeSkeleton,
+  TrashSkeleton,
+} from "./components/ui/Skeleton";
 import { Toaster } from "./components/ui/Toaster";
-import { AdminView } from "./components/views/AdminView";
-import { DriveView } from "./components/views/DriveView";
 import { LoginView } from "./components/views/LoginView";
-import { PublicShareView } from "./components/views/PublicShareView";
-import { SharedByMeView } from "./components/views/SharedByMeView";
-import { SharedWithMeView } from "./components/views/SharedWithMeView";
-import { TrashView } from "./components/views/TrashView";
 import { ApiError, api, setUnauthorizedHandler } from "./lib/api";
-import { applyTheme, getInitialTheme, saveTheme, type ThemeMode } from "./lib/theme";
+import { createFoldersAndEnqueue, extractInputFolderFiles } from "./lib/folderUpload";
+import {
+  applyTheme,
+  getInitialThemePreference,
+  resolveTheme,
+  saveThemePreference,
+  type ThemeMode,
+  type ThemePreference,
+} from "./lib/theme";
 import { UploadQueue, type UploadTask } from "./lib/uploader";
 import { sanitizeNextPath } from "./lib/utils";
-import type { AuthSession } from "./types";
+import type { AuthSession, FileEntry } from "./types";
+
+const DriveView = lazy(() =>
+  import("./components/views/DriveView").then((m) => ({ default: m.DriveView })),
+);
+const RecentView = lazy(() =>
+  import("./components/views/RecentView").then((m) => ({ default: m.RecentView })),
+);
+const StarredView = lazy(() =>
+  import("./components/views/StarredView").then((m) => ({ default: m.StarredView })),
+);
+const StorageView = lazy(() =>
+  import("./components/views/StorageView").then((m) => ({ default: m.StorageView })),
+);
+const SharedWithMeView = lazy(() =>
+  import("./components/views/SharedWithMeView").then((m) => ({ default: m.SharedWithMeView })),
+);
+const SharedByMeView = lazy(() =>
+  import("./components/views/SharedByMeView").then((m) => ({ default: m.SharedByMeView })),
+);
+const TrashView = lazy(() =>
+  import("./components/views/TrashView").then((m) => ({ default: m.TrashView })),
+);
+const ProfileView = lazy(() =>
+  import("./components/views/ProfileView").then((m) => ({ default: m.ProfileView })),
+);
+const AdminView = lazy(() =>
+  import("./components/views/AdminView").then((m) => ({ default: m.AdminView })),
+);
+const PublicShareView = lazy(() =>
+  import("./components/views/PublicShareView").then((m) => ({ default: m.PublicShareView })),
+);
+const PreviewModal = lazy(() =>
+  import("./components/features/PreviewModal").then((m) => ({ default: m.PreviewModal })),
+);
 
 interface LocationState {
   pathname: string;
@@ -49,6 +92,12 @@ function routeKeyFromPathname(pathname: string): AppRouteKey | null {
   switch (pathname) {
     case "/":
       return "drive";
+    case "/recent":
+      return "recent";
+    case "/starred":
+      return "starred";
+    case "/storage":
+      return "storage";
     case "/shared-with-me":
       return "shared-with-me";
     case "/shared-by-me":
@@ -57,6 +106,8 @@ function routeKeyFromPathname(pathname: string): AppRouteKey | null {
       return "trash";
     case "/admin":
       return "admin";
+    case "/profile":
+      return "profile";
     default:
       return null;
   }
@@ -70,13 +121,24 @@ function readDrivePath(search: string): string {
 export function App() {
   const queryClient = useQueryClient();
   const [location, setLocation] = useState<LocationState>(readLocation);
-  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [themePreference, setThemePreference] = useState<ThemePreference>(
+    getInitialThemePreference,
+  );
+  const [systemDark, setSystemDark] = useState<boolean>(() =>
+    typeof window !== "undefined"
+      ? Boolean(window.matchMedia?.("(prefers-color-scheme: dark)").matches)
+      : false,
+  );
+  const theme: ThemeMode =
+    themePreference === "system" ? (systemDark ? "dark" : "light") : themePreference;
   const [searchValue, setSearchValue] = useState("");
   const [submittedSearch, setSubmittedSearch] = useState("");
   const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [quickPreviewEntry, setQuickPreviewEntry] = useState<FileEntry | null>(null);
   const [uploadTasks, setUploadTasks] = useState<UploadTask[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const uploadQueueRef = useRef<UploadQueue | null>(null);
 
   const createUploadQueue = useCallback(
@@ -123,9 +185,18 @@ export function App() {
   }, [hasActiveUploads]);
 
   useEffect(() => {
-    applyTheme(theme);
-    saveTheme(theme);
-  }, [theme]);
+    const mq = window.matchMedia?.("(prefers-color-scheme: dark)");
+    if (!mq) return;
+    const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
+    setSystemDark(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
+    applyTheme(resolveTheme(themePreference));
+    saveThemePreference(themePreference);
+  }, [themePreference]);
 
   const navigate = useCallback((to: string, options?: { replace?: boolean }) => {
     const safe = to.startsWith("/") ? to : `/${to}`;
@@ -144,7 +215,7 @@ export function App() {
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+    setThemePreference((prev) => (resolveTheme(prev) === "dark" ? "light" : "dark"));
   }, []);
 
   const shareToken = parseShareToken(location.pathname);
@@ -243,13 +314,15 @@ export function App() {
     const cachedSession = queryClient.getQueryData<AuthSession | null>(["auth", "me"]);
     return (
       <>
-        <PublicShareView
-          token={shareToken}
-          theme={theme}
-          onToggleTheme={toggleTheme}
-          isAuthenticated={Boolean(cachedSession)}
-          onNavigate={navigate}
-        />
+        <Suspense fallback={<SessionSkeleton />}>
+          <PublicShareView
+            token={shareToken}
+            theme={theme}
+            onToggleTheme={toggleTheme}
+            isAuthenticated={Boolean(cachedSession)}
+            onNavigate={navigate}
+          />
+        </Suspense>
         <Toaster theme={theme} />
       </>
     );
@@ -257,14 +330,10 @@ export function App() {
 
   if (authQuery.isLoading) {
     return (
-      <div className="flex min-h-dvh items-center justify-center bg-[var(--bg)] px-4">
-        <div className="w-full max-w-xs space-y-3" aria-busy="true" aria-label="Memuat sesi">
-          <Skeleton className="h-7 w-32" />
-          <Skeleton className="h-4 w-56" />
-          <Skeleton className="h-10 w-full" />
-        </div>
+      <>
+        <SessionSkeleton />
         <Toaster theme={theme} />
-      </div>
+      </>
     );
   }
 
@@ -331,30 +400,94 @@ export function App() {
     }
   };
 
+  const openUploadFolderPicker = () => {
+    if (folderInputRef.current) {
+      folderInputRef.current.value = "";
+      folderInputRef.current.click();
+    }
+  };
+
+  const handleFolderSelected = async (files: FileList) => {
+    const items = extractInputFolderFiles(files);
+    if (items.length === 0) return;
+    try {
+      await createFoldersAndEnqueue(
+        items,
+        currentDrivePath,
+        (parent, name) => api.mkdir(parent, name),
+        (batch, dest) => enqueueUploads(batch, dest),
+      );
+      void queryClient.invalidateQueries({ queryKey: ["files"] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Gagal membuat struktur folder unggahan.");
+    }
+  };
+
   let pageContent: ReactNode;
   if (routeKey === "drive") {
     pageContent = (
-      <DriveView
-        currentPath={currentDrivePath}
-        onNavigatePath={navigateDrivePath}
-        searchQuery={submittedSearch}
-        onClearSearch={clearSearch}
-        onUploadFiles={enqueueUploads}
-        onOpenNewFolder={() => setNewFolderOpen(true)}
-        onOpenUploadPicker={openUploadPicker}
-        baseUrl={session.base_url}
-      />
+      <Suspense fallback={<FileListSkeleton rows={6} />}>
+        <DriveView
+          currentPath={currentDrivePath}
+          onNavigatePath={navigateDrivePath}
+          searchQuery={submittedSearch}
+          onClearSearch={clearSearch}
+          onUploadFiles={enqueueUploads}
+          onOpenNewFolder={() => setNewFolderOpen(true)}
+          onOpenUploadPicker={openUploadPicker}
+          onOpenUploadFolder={openUploadFolderPicker}
+          baseUrl={session.base_url}
+        />
+      </Suspense>
+    );
+  } else if (routeKey === "recent") {
+    pageContent = (
+      <Suspense fallback={<FileListSkeleton rows={5} />}>
+        <RecentView onNavigatePath={navigateDrivePath} />
+      </Suspense>
+    );
+  } else if (routeKey === "starred") {
+    pageContent = (
+      <Suspense fallback={<FileListSkeleton rows={4} />}>
+        <StarredView onNavigatePath={navigateDrivePath} />
+      </Suspense>
+    );
+  } else if (routeKey === "storage") {
+    pageContent = (
+      <Suspense fallback={<FileListSkeleton rows={6} />}>
+        <StorageView onNavigate={navigate} />
+      </Suspense>
     );
   } else if (routeKey === "shared-with-me") {
-    pageContent = <SharedWithMeView onNavigate={navigate} />;
+    pageContent = (
+      <Suspense fallback={<SharedWithMeSkeleton />}>
+        <SharedWithMeView onNavigate={navigate} />
+      </Suspense>
+    );
   } else if (routeKey === "shared-by-me") {
-    pageContent = <SharedByMeView baseUrl={session.base_url} />;
+    pageContent = (
+      <Suspense fallback={<SharedByMeSkeleton />}>
+        <SharedByMeView baseUrl={session.base_url} />
+      </Suspense>
+    );
   } else if (routeKey === "trash") {
-    pageContent = <TrashView />;
+    pageContent = (
+      <Suspense fallback={<TrashSkeleton />}>
+        <TrashView />
+      </Suspense>
+    );
+  } else if (routeKey === "profile") {
+    pageContent = (
+      <Suspense fallback={<FileListSkeleton rows={4} />}>
+        <ProfileView session={session} onNavigate={navigate} />
+      </Suspense>
+    );
   } else if (routeKey === "admin") {
     pageContent =
       session.user.role === "admin" ? (
-        <AdminView currentUserId={session.user.id} />
+        <Suspense fallback={<AdminUsersSkeleton />}>
+          <AdminView currentUserId={session.user.id} />
+        </Suspense>
       ) : (
         <section className="mx-auto max-w-lg rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 text-center space-y-3 view-enter">
           <h1 className="text-lg font-semibold text-[var(--fg)]">Akses ditolak</h1>
@@ -396,20 +529,37 @@ export function App() {
           e.target.value = "";
         }}
       />
+      <input
+        ref={folderInputRef}
+        type="file"
+        multiple
+        className="sr-only"
+        aria-hidden="true"
+        tabIndex={-1}
+        {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+        onChange={(e) => {
+          if (e.target.files && e.target.files.length > 0) {
+            void handleFolderSelected(e.target.files);
+          }
+          e.target.value = "";
+        }}
+      />
       <AppShell
         user={session.user}
         effectiveQuotaBytes={session.effective_quota_bytes}
         activeRoute={activeRoute}
         onNavigate={navigate}
+        onQuickOpenFile={setQuickPreviewEntry}
         onLogout={() => logoutMutation.mutate()}
         isLoggingOut={logoutMutation.isPending}
-        theme={theme}
-        onToggleTheme={toggleTheme}
+        themePreference={themePreference}
+        onThemePreferenceChange={setThemePreference}
         searchValue={searchValue}
         onSearchChange={setSearchValue}
         onSearchSubmit={handleSearchSubmit}
         onNewFolder={routeKey === "drive" ? () => setNewFolderOpen(true) : undefined}
         onUploadFiles={routeKey === "drive" ? openUploadPicker : undefined}
+        onUploadFolder={routeKey === "drive" ? openUploadFolderPicker : undefined}
       >
         {pageContent}
       </AppShell>
@@ -419,6 +569,15 @@ export function App() {
         onOpenChange={setNewFolderOpen}
         parentPath={currentDrivePath}
       />
+
+      {quickPreviewEntry && (
+        <Suspense fallback={null}>
+          <PreviewModal
+            entry={quickPreviewEntry}
+            onClose={() => setQuickPreviewEntry(null)}
+          />
+        </Suspense>
+      )}
 
       <UploadTray
         tasks={uploadTasks}

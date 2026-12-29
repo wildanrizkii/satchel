@@ -163,20 +163,22 @@ type sharedWithMeItem struct {
 }
 
 type publicShareMeta struct {
-	Token            string  `json:"token"`
-	Mode             string  `json:"mode"`
-	TargetKind       string  `json:"target_kind"`
-	TargetName       string  `json:"target_name"`
-	EffectivePerm    string  `json:"effective_perm"`
-	RequiresPasscode bool    `json:"requires_passcode"`
-	Unlocked         bool    `json:"unlocked"`
-	RequiresLogin    bool    `json:"requires_login"`
-	ExpiresAt        *string `json:"expires_at"`
-	MaxUploadBytes   *int64  `json:"max_upload_bytes"`
-	MaxFileSizeBytes *int64  `json:"max_file_size_bytes"`
-	UploadedBytes    int64   `json:"uploaded_bytes"`
-	ChunkSize        int64   `json:"chunk_size"`
-	Label            string  `json:"label"`
+	Token                         string  `json:"token"`
+	Mode                          string  `json:"mode"`
+	TargetKind                    string  `json:"target_kind"`
+	TargetName                    string  `json:"target_name"`
+	EffectivePerm                 string  `json:"effective_perm"`
+	RequiresPasscode              bool    `json:"requires_passcode"`
+	Unlocked                      bool    `json:"unlocked"`
+	RequiresLogin                 bool    `json:"requires_login"`
+	ExpiresAt                     *string `json:"expires_at"`
+	MaxUploadBytes                *int64  `json:"max_upload_bytes"`
+	MaxFileSizeBytes              *int64  `json:"max_file_size_bytes"`
+	UploadedBytes                 int64   `json:"uploaded_bytes"`
+	OwnerRemainingBytes           *int64  `json:"owner_remaining_bytes,omitempty"`
+	EffectiveRemainingUploadBytes *int64  `json:"effective_remaining_upload_bytes,omitempty"`
+	ChunkSize                     int64   `json:"chunk_size"`
+	Label                         string  `json:"label"`
 }
 
 type shareUploadSession struct {
@@ -369,22 +371,72 @@ func (s *server) handlePublicShareMeta(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusOK, publicShareMeta{
+	var ownerRemaining *int64
+	var effectiveRemaining *int64
+	if unlocked && sh.TargetKind == "dir" && (effectivePerm == shares.PermUploader || effectivePerm == shares.PermEditor) {
+		if owner, err := s.users.GetByID(r.Context(), sh.OwnerID); err == nil {
+			quota := s.effectiveQuota(r.Context(), &owner)
+			if quota >= 0 {
+				var reserved int64
+				nowStr := time.Now().UTC().Format(time.RFC3339)
+				_ = s.db.SQL().QueryRowContext(
+					r.Context(),
+					`SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE owner_id = ? AND expires_at > ?`,
+					sh.OwnerID, nowStr,
+				).Scan(&reserved)
+				rem := quota - owner.UsedBytes - reserved
+				if rem < 0 {
+					rem = 0
+				}
+				ownerRemaining = &rem
+			}
+		}
+
+		var shareRemaining *int64
+		if sh.MaxUploadBytes != nil && *sh.MaxUploadBytes >= 0 {
+			rem := *sh.MaxUploadBytes - sh.UploadedBytes
+			if rem < 0 {
+				rem = 0
+			}
+			shareRemaining = &rem
+		}
+		switch {
+		case ownerRemaining != nil && shareRemaining != nil:
+			v := *ownerRemaining
+			if *shareRemaining < v {
+				v = *shareRemaining
+			}
+			effectiveRemaining = &v
+		case ownerRemaining != nil:
+			v := *ownerRemaining
+			effectiveRemaining = &v
+		case shareRemaining != nil:
+			v := *shareRemaining
+			effectiveRemaining = &v
+		}
+	}
+
+	meta := publicShareMeta{
 		Token:            sh.Token,
 		Mode:             sh.Mode,
 		TargetKind:       sh.TargetKind,
-		TargetName:       targetBaseName(sh.TargetRelPath),
 		EffectivePerm:    effectivePerm,
 		RequiresPasscode: requiresPasscode,
 		Unlocked:         unlocked,
 		RequiresLogin:    requiresLogin,
 		ExpiresAt:        sh.ExpiresAt,
-		MaxUploadBytes:   sh.MaxUploadBytes,
-		MaxFileSizeBytes: sh.MaxFileSizeBytes,
-		UploadedBytes:    sh.UploadedBytes,
 		ChunkSize:        s.chunkSize(),
-		Label:            sh.Label,
-	})
+	}
+	if unlocked {
+		meta.TargetName = targetBaseName(sh.TargetRelPath)
+		meta.Label = sh.Label
+		meta.MaxUploadBytes = sh.MaxUploadBytes
+		meta.MaxFileSizeBytes = sh.MaxFileSizeBytes
+		meta.UploadedBytes = sh.UploadedBytes
+		meta.OwnerRemainingBytes = ownerRemaining
+		meta.EffectiveRemainingUploadBytes = effectiveRemaining
+	}
+	writeJSON(w, http.StatusOK, meta)
 }
 
 func (s *server) handlePublicShareUnlock(w http.ResponseWriter, r *http.Request) {

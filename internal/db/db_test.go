@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -69,8 +70,8 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 	if err := database.QueryRow("PRAGMA user_version").Scan(&userVersion); err != nil {
 		t.Fatalf("PRAGMA user_version query failed: %v", err)
 	}
-	if userVersion != 1 {
-		t.Errorf("user_version = %d, want 1", userVersion)
+	if userVersion != 4 {
+		t.Errorf("user_version = %d, want 4", userVersion)
 	}
 
 	wantTables := map[string][]string{
@@ -78,7 +79,7 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 			"id", "username", "display_name", "role",
 			"password_kdf", "password_salt", "password_hash",
 			"quota_bytes", "used_bytes", "disabled",
-			"created_at", "updated_at",
+			"created_at", "updated_at", "email",
 		},
 		"sessions": {
 			"token_hash", "user_id", "ip", "user_agent",
@@ -109,6 +110,12 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 		},
 		"settings": {
 			"key", "value", "updated_at",
+		},
+		"favorites": {
+			"user_id", "rel_path", "kind", "created_at",
+		},
+		"recent_files": {
+			"user_id", "rel_path", "kind", "last_opened_at",
 		},
 	}
 
@@ -148,6 +155,8 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 		"idx_trash_items_owner_id",
 		"idx_trash_items_purge_after",
 		"idx_audit_logs_time",
+		"idx_users_email_unique",
+		"idx_recent_files_user_time",
 	}
 	idxRows, err := database.Query(`SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'`)
 	if err != nil {
@@ -175,7 +184,7 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 
 	wantSettings := map[string]string{
 		"trash_retention_days":  "30",
-		"default_quota_bytes":   "-1",
+		"default_quota_bytes":   "26843545600",
 		"registration_disabled": "1",
 	}
 	for k, want := range wantSettings {
@@ -231,8 +240,8 @@ func TestDBOpenIdempotent(t *testing.T) {
 	if err := second.QueryRow("PRAGMA user_version").Scan(&userVersion); err != nil {
 		t.Fatalf("PRAGMA user_version query failed: %v", err)
 	}
-	if userVersion != 1 {
-		t.Errorf("user_version = %d, want 1", userVersion)
+	if userVersion != 4 {
+		t.Errorf("user_version = %d, want 4", userVersion)
 	}
 
 	var username string
@@ -314,5 +323,89 @@ func TestDBConstraintsAndSpecialPath(t *testing.T) {
 		if count != 0 {
 			t.Errorf("expected ON DELETE CASCADE to clear %s, got %d rows", table, count)
 		}
+	}
+}
+
+func TestDBMigrateV1ToV2(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "satchel.db")
+	dsn, err := sqliteDSN(dbPath)
+	if err != nil {
+		t.Fatalf("sqliteDSN() failed: %v", err)
+	}
+
+	raw, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("open raw v1 db: %v", err)
+	}
+	if _, err := raw.Exec(schemaV1 + "PRAGMA user_version = 1;"); err != nil {
+		raw.Close()
+		t.Fatalf("seed v1 schema: %v", err)
+	}
+	if _, err := raw.Exec(
+		`INSERT INTO users (id, username, display_name, role, password_kdf, password_salt, password_hash, quota_bytes, used_bytes, disabled, created_at, updated_at)
+		 VALUES ('u1', 'alice', 'Alice', 'user', 'pbkdf2', 'aa', 'bb', NULL, 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+	); err != nil {
+		raw.Close()
+		t.Fatalf("seed v1 user: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw v1 db: %v", err)
+	}
+
+	migrated, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open() migrating v1->v2 failed: %v", err)
+	}
+	defer migrated.Close()
+
+	var version int
+	if err := migrated.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if version != 4 {
+		t.Fatalf("user_version = %d, want 4", version)
+	}
+
+	var defaultQuota string
+	if err := migrated.QueryRow("SELECT value FROM settings WHERE key = 'default_quota_bytes'").Scan(&defaultQuota); err != nil {
+		t.Fatalf("read default_quota_bytes: %v", err)
+	}
+	if defaultQuota != "26843545600" {
+		t.Fatalf("migrated default_quota_bytes = %q, want 26843545600 (25 GiB)", defaultQuota)
+	}
+
+	var email sql.NullString
+	if err := migrated.QueryRow("SELECT email FROM users WHERE id = 'u1'").Scan(&email); err != nil {
+		t.Fatalf("query migrated user email: %v", err)
+	}
+	if email.Valid {
+		t.Fatalf("expected existing v1 user email to be NULL, got %q", email.String)
+	}
+
+	// Multiple NULL or empty emails must be allowed.
+	for _, row := range []struct {
+		id, username string
+		email        any
+	}{
+		{"u2", "bob", nil},
+		{"u3", "carol", ""},
+		{"u4", "dave", ""},
+	} {
+		if _, err := migrated.Exec(
+			`INSERT INTO users (id, username, display_name, role, password_kdf, password_salt, password_hash, email, created_at, updated_at)
+			 VALUES (?, ?, ?, 'user', 'pbkdf2', 'aa', 'bb', ?, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+			row.id, row.username, row.username, row.email,
+		); err != nil {
+			t.Fatalf("expected blank/NULL email for %s to succeed: %v", row.username, err)
+		}
+	}
+
+	// Non-empty emails must be unique case-insensitively.
+	if _, err := migrated.Exec(`UPDATE users SET email = 'alice@example.com' WHERE id = 'u1'`); err != nil {
+		t.Fatalf("set email for u1 failed: %v", err)
+	}
+	if _, err := migrated.Exec(`UPDATE users SET email = 'ALICE@EXAMPLE.COM' WHERE id = 'u2'`); err == nil {
+		t.Fatal("expected COLLATE NOCASE unique constraint error for duplicate email")
 	}
 }

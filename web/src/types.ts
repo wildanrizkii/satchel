@@ -14,12 +14,63 @@ export interface User {
   id: string;
   username: string;
   display_name: string;
+  email: string | null;
   role: UserRole;
   quota_bytes: number | null;
   used_bytes: number;
   disabled: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface UpdateProfileInput {
+  display_name?: string;
+  username?: string;
+  email?: string | null;
+  current_password?: string;
+}
+
+export interface ChangePasswordInput {
+  current_password: string;
+  new_password: string;
+}
+
+export interface ActiveSessionInfo {
+  id: string;
+  ip: string;
+  user_agent: string;
+  created_at: string;
+  expires_at: string;
+  last_seen_at: string;
+  current: boolean;
+}
+
+export interface RecentFileEntry extends FileEntry {
+  last_opened_at: string;
+}
+
+export interface StorageCategorySummary {
+  key: string;
+  label: string;
+  bytes: number;
+  count: number;
+}
+
+export interface StorageLargestFile extends FileEntry {
+  category: string;
+}
+
+export interface StorageSummary {
+  total_bytes: number;
+  used_bytes: number;
+  quota_bytes: number;
+  total_files: number;
+  total_folders: number;
+  trash_bytes: number;
+  trash_count: number;
+  categories: StorageCategorySummary[];
+  largest_files: StorageLargestFile[];
+  truncated: boolean;
 }
 
 export interface AuthSession {
@@ -127,6 +178,8 @@ export interface PublicShareInfo {
   max_upload_bytes: number | null;
   max_file_size_bytes: number | null;
   uploaded_bytes: number;
+  owner_remaining_bytes?: number | null;
+  effective_remaining_upload_bytes?: number | null;
   chunk_size: number;
   label: string;
 }

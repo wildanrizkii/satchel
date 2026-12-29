@@ -749,6 +749,9 @@ export function ShareDialog({
                           />
                         </div>
                       </div>
+                      <p className="text-xs text-[var(--fg-muted)]">
+                        Kapasitas unggahan efektif selalu dibatasi sisa penyimpanan akun pemilik folder.
+                      </p>
                       {isEditing && (hadUploadCap || hadFileCap) && (
                         <p className="text-xs text-[var(--fg-muted)]">
                           Mengosongkan batas yang sudah diatur akan menghapus batas tersebut (tanpa batas).

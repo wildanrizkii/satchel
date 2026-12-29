@@ -9,20 +9,10 @@ import {
   Clock,
   Download,
   Eye,
-  File as FileIcon,
-  FileArchive,
-  FileAudio,
-  FileCode2,
-  FileImage,
-  FileSpreadsheet,
-  FileText,
-  FileVideo,
   Folder,
   FolderInput,
   FolderPlus,
   FolderUp,
-  LayoutGrid,
-  List,
   Loader2,
   Lock,
   LogIn,
@@ -42,28 +32,36 @@ import {
   useState,
   type DragEvent,
   type FormEvent,
-  type KeyboardEvent,
   type ReactNode,
 } from "react";
 import { toast } from "sonner";
 import { ApiError, api } from "../../lib/api";
+import { getEntryIcon } from "../../lib/fileIcons";
 import { formatBytes, formatDate, formatDateTime } from "../../lib/format";
 import type { ThemeMode } from "../../lib/theme";
 import { UploadQueue, type UploadTask } from "../../lib/uploader";
 import { cn } from "../../lib/utils";
 import type { FileEntry, PublicShareInfo, SortDirection, SortField } from "../../types";
+import { FolderPickerPanel } from "../features/FileContextModals";
 import { PreviewModal } from "../features/PreviewModal";
 import { SHARE_PERMISSION_LABELS } from "../features/ShareDialog";
 import { UploadTray } from "../features/UploadTray";
+import { ActionMenu, type ActionMenuItem } from "../ui/ActionMenu";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Dialog, DialogContent } from "../ui/Dialog";
 import { Input, Label } from "../ui/Input";
 import { SatchelLogo } from "../ui/SatchelLogo";
 import { Select, type SelectOption } from "../ui/Select";
-import { Skeleton } from "../ui/Skeleton";
-
-type ViewMode = "list" | "grid";
+import { FileGridSkeleton, FileListSkeleton, Skeleton } from "../ui/Skeleton";
+import { ErrorState } from "../ui/StateBlock";
+import {
+  TreeTable,
+  type TreeTableColumn,
+  type TreeTableRow,
+  type TreeTableSort,
+} from "../ui/TreeTable";
+import { ViewModeToggle, type ViewMode } from "../ui/ViewModeToggle";
 
 const SHARE_VIEW_MODE_KEY = "satchel:share-view-mode";
 
@@ -81,56 +79,6 @@ function getInitialViewMode(): ViewMode {
   } catch {
     return "list";
   }
-}
-
-function getEntryIcon(entry: { kind: "file" | "dir"; name: string }) {
-  if (entry.kind === "dir") return { Icon: Folder, colorClass: "text-[var(--accent)]" };
-  const ext = entry.name.includes(".")
-    ? entry.name.slice(entry.name.lastIndexOf(".")).toLowerCase()
-    : "";
-  if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".ico"].includes(ext)) {
-    return { Icon: FileImage, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".mp4", ".webm", ".mov", ".m4v", ".ogv"].includes(ext)) {
-    return { Icon: FileVideo, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus"].includes(ext)) {
-    return { Icon: FileAudio, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".zip", ".tar", ".gz", ".7z", ".rar", ".bz2", ".xz"].includes(ext)) {
-    return { Icon: FileArchive, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".csv", ".xls", ".xlsx", ".ods"].includes(ext)) {
-    return { Icon: FileSpreadsheet, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if (
-    [
-      ".js",
-      ".mjs",
-      ".ts",
-      ".tsx",
-      ".jsx",
-      ".go",
-      ".py",
-      ".rs",
-      ".json",
-      ".yaml",
-      ".yml",
-      ".toml",
-      ".html",
-      ".htm",
-      ".xml",
-      ".css",
-      ".sql",
-      ".sh",
-    ].includes(ext)
-  ) {
-    return { Icon: FileCode2, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".pdf", ".txt", ".md", ".doc", ".docx", ".odt"].includes(ext)) {
-    return { Icon: FileText, colorClass: "text-[var(--fg-muted)]" };
-  }
-  return { Icon: FileIcon, colorClass: "text-[var(--fg-muted)]" };
 }
 
 function validateEntryName(raw: string): string | null {
@@ -194,7 +142,7 @@ function ShareShell({
   return (
     <div className="flex min-h-dvh flex-col bg-[var(--bg)] text-[var(--fg)]">
       <header className="sticky top-0 z-20 border-b border-[var(--border)] bg-[var(--surface)]/95 backdrop-blur-sm">
-        <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-3 px-4 sm:px-6">
+        <div className="flex h-14 w-full items-center justify-between gap-3 px-4 sm:px-6">
           <div className="flex items-center gap-2.5 min-w-0">
             <SatchelLogo size={26} />
             <span className="text-base font-semibold tracking-[-0.02em] text-[var(--fg)]">
@@ -231,7 +179,7 @@ function ShareShell({
           </div>
         </div>
       </header>
-      <main className="mx-auto flex w-full max-w-6xl flex-1 flex-col px-4 py-6 sm:px-6 sm:py-8">
+      <main className="flex w-full flex-1 flex-col px-4 py-6 sm:px-6 sm:py-8">
         {children}
       </main>
     </div>
@@ -469,15 +417,24 @@ function DropBoxView({
     );
   }
 
-  const hasUploadCap = share.max_upload_bytes !== null && share.max_upload_bytes >= 0;
+  const hasShareCap = share.max_upload_bytes !== null && share.max_upload_bytes >= 0;
   const uploadCapBytes = share.max_upload_bytes ?? 0;
+  const hasEffectiveRemaining =
+    share.effective_remaining_upload_bytes !== null &&
+    share.effective_remaining_upload_bytes !== undefined;
+  const effectiveRemaining = share.effective_remaining_upload_bytes ?? 0;
+  const hasUploadCap = hasShareCap || hasEffectiveRemaining;
   const capPct =
-    hasUploadCap && uploadCapBytes > 0
+    hasShareCap && uploadCapBytes > 0
       ? Math.min(100, Math.round((share.uploaded_bytes / uploadCapBytes) * 100))
-      : hasUploadCap && uploadCapBytes === 0
+      : hasShareCap && uploadCapBytes === 0
         ? 100
-        : 0;
-  const capReached = hasUploadCap && share.uploaded_bytes >= uploadCapBytes;
+        : hasEffectiveRemaining && effectiveRemaining === 0
+          ? 100
+          : 0;
+  const capReached =
+    (hasShareCap && share.uploaded_bytes >= uploadCapBytes) ||
+    (hasEffectiveRemaining && effectiveRemaining <= 0);
 
   const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
     if (!event.dataTransfer.types.includes("Files")) return;
@@ -512,7 +469,7 @@ function DropBoxView({
   };
 
   return (
-    <div className="mx-auto w-full max-w-2xl space-y-6 view-enter">
+    <div className="w-full space-y-6 view-enter">
       <div className="space-y-2">
         <div className="flex flex-wrap items-center gap-2">
           <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)] break-words">
@@ -537,27 +494,37 @@ function DropBoxView({
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="font-medium text-[var(--fg)]">Kapasitas unggahan tautan</span>
             <span className="tabular-nums text-[var(--fg-muted)]">
-              {formatBytes(share.uploaded_bytes)} / {formatBytes(uploadCapBytes)}
+              {hasShareCap
+                ? `${formatBytes(share.uploaded_bytes)} / ${formatBytes(uploadCapBytes)}`
+                : `Sisa ${formatBytes(effectiveRemaining)}`}
             </span>
           </div>
-          <div
-            role="progressbar"
-            aria-label="Kapasitas unggahan terpakai"
-            aria-valuenow={capPct}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            className="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-muted)]"
-          >
+          {hasShareCap && (
             <div
-              className={cn(
-                "h-full rounded-full transition-[width] duration-200",
-                capReached ? "bg-[var(--danger)]" : "bg-[var(--accent)]",
-              )}
-              style={{ width: `${capPct}%` }}
-            />
-          </div>
+              role="progressbar"
+              aria-label="Kapasitas unggahan terpakai"
+              aria-valuenow={capPct}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              className="h-2 w-full overflow-hidden rounded-full bg-[var(--surface-muted)]"
+            >
+              <div
+                className={cn(
+                  "h-full rounded-full transition-[width] duration-200",
+                  capReached ? "bg-[var(--danger)]" : "bg-[var(--accent)]",
+                )}
+                style={{ width: `${capPct}%` }}
+              />
+            </div>
+          )}
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--fg-muted)]">
-            <span>{capReached ? "Batas unggahan sudah tercapai." : `${capPct}% terpakai`}</span>
+            <span>
+              {capReached
+                ? "Batas unggahan atau sisa penyimpanan pemilik sudah penuh."
+                : hasEffectiveRemaining
+                  ? `Sisa tersedia: ${formatBytes(effectiveRemaining)} (dibatasi sisa penyimpanan pemilik)`
+                  : `${capPct}% terpakai`}
+            </span>
             {share.max_file_size_bytes !== null && share.max_file_size_bytes > 0 && (
               <span className="tabular-nums">
                 Maks. per file: {formatBytes(share.max_file_size_bytes)}
@@ -905,6 +872,7 @@ function ShareMoveDialog({
   onClose: () => void;
   onMoved: () => void;
 }) {
+  const queryClient = useQueryClient();
   const [browsePath, setBrowsePath] = useState("");
   const [error, setError] = useState<string | null>(null);
   const open = entries.length > 0;
@@ -948,6 +916,27 @@ function ShareMoveDialog({
     },
   });
 
+  const handleCreateFolderInSharePicker = async (name: string) => {
+    const res = await api.shareMkdir(token, browsePath, name);
+    await queryClient.invalidateQueries({ queryKey: ["share-files", token] });
+    toast.success(`Folder "${name}" berhasil dibuat.`);
+    return res.path;
+  };
+
+  const shareSourceLabel = (() => {
+    if (entries.length === 0) return undefined;
+    const parents = new Set(
+      entries.map((e) => {
+        const idx = e.rel_path.lastIndexOf("/");
+        return idx === -1 ? "" : e.rel_path.slice(0, idx);
+      }),
+    );
+    if (parents.size > 1) return "Beberapa lokasi";
+    const only = [...parents][0];
+    if (!only) return rootLabel;
+    return `${rootLabel} / ${only.split("/").join(" / ")}`;
+  })();
+
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && onClose()}>
       <DialogContent
@@ -956,99 +945,21 @@ function ShareMoveDialog({
         description={`Pilih folder tujuan di dalam "${rootLabel}".`}
       >
         <div className="space-y-4">
-          <nav
-            aria-label="Lokasi tujuan dalam folder dibagikan"
-            className="flex flex-wrap items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-xs"
-          >
-            {crumbs.map((crumb, idx) => {
-              const isLast = idx === crumbs.length - 1;
-              return (
-                <div key={crumb.path || "share-root"} className="flex items-center gap-1 min-w-0">
-                  {idx > 0 && (
-                    <ChevronRight
-                      className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]"
-                      aria-hidden="true"
-                    />
-                  )}
-                  <button
-                    type="button"
-                    disabled={isLast}
-                    onClick={() => setBrowsePath(crumb.path)}
-                    className={cn(
-                      "rounded px-1.5 py-1 truncate max-w-[160px] min-h-[32px] sm:min-h-[26px]",
-                      isLast
-                        ? "font-semibold text-[var(--fg)] cursor-default"
-                        : "text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)]",
-                    )}
-                  >
-                    {crumb.label}
-                  </button>
-                </div>
-              );
-            })}
-          </nav>
-
-          <div className="min-h-[180px] max-h-[280px] overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)]">
-            {listQuery.isLoading ? (
-              <div className="p-3 space-y-2">
-                <Skeleton className="h-9 w-full" />
-                <Skeleton className="h-9 w-full" />
-                <Skeleton className="h-9 w-3/4" />
-              </div>
-            ) : listQuery.isError ? (
-              <div className="p-4 text-center text-sm text-[var(--danger-soft-fg)]">
-                Gagal memuat daftar folder.
-              </div>
-            ) : folders.length === 0 ? (
-              <div className="flex h-[180px] items-center justify-center px-4 text-center text-sm text-[var(--fg-muted)]">
-                Tidak ada subfolder di lokasi ini.
-              </div>
-            ) : (
-              <ul className="divide-y divide-[var(--border)]">
-                {folders.map((folder) => {
-                  const blocked = isDescendantOrSelf(folder.rel_path, sourcePaths);
-                  return (
-                    <li key={folder.rel_path}>
-                      <button
-                        type="button"
-                        disabled={blocked}
-                        onClick={() => setBrowsePath(folder.rel_path)}
-                        className="flex w-full min-h-[44px] sm:min-h-[40px] items-center justify-between gap-2 px-3 text-left text-sm text-[var(--fg)] hover:bg-[var(--surface-elevated)] disabled:opacity-45 disabled:hover:bg-transparent"
-                      >
-                        <span className="flex min-w-0 items-center gap-2.5">
-                          <Folder
-                            className="h-4 w-4 shrink-0 text-[var(--accent)]"
-                            aria-hidden="true"
-                          />
-                          <span className="truncate">{folder.name}</span>
-                        </span>
-                        <ChevronRight
-                          className="h-4 w-4 shrink-0 text-[var(--fg-muted)]"
-                          aria-hidden="true"
-                        />
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-
-          {isDescendantOrSelf(browsePath, sourcePaths) && (
-            <p className="text-xs text-[var(--warning-soft-fg)]">
-              Tidak dapat memilih folder yang sama atau berada di dalam item sumber.
-            </p>
-          )}
-          {!isDescendantOrSelf(browsePath, sourcePaths) && isSameDirMove && (
-            <p className="text-xs text-[var(--fg-muted)]">
-              Item sudah berada di folder ini. Pilih folder lain.
-            </p>
-          )}
-          {error && (
-            <p role="alert" className="text-xs text-[var(--danger-soft-fg)]">
-              {error}
-            </p>
-          )}
+          <FolderPickerPanel
+            crumbs={crumbs}
+            browsePath={browsePath}
+            onSelectPath={setBrowsePath}
+            sourcePaths={sourcePaths}
+            sourceLabel={shareSourceLabel}
+            folders={folders}
+            isLoading={listQuery.isLoading}
+            isError={listQuery.isError}
+            isInvalidDescendant={isDescendantOrSelf(browsePath, sourcePaths)}
+            isSameDirMove={isSameDirMove}
+            error={error}
+            ariaLabel="Lokasi tujuan dalam folder dibagikan"
+            onCreateFolder={handleCreateFolderInSharePicker}
+          />
 
           <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
             <Button variant="secondary" onClick={onClose} disabled={mutation.isPending}>
@@ -1128,160 +1039,7 @@ function ShareDeleteDialog({
 
 interface ShareMenuState {
   entry: FileEntry;
-  top: number;
-  left: number;
   triggerEl: HTMLButtonElement;
-}
-
-function ShareEntryActionMenu({
-  menu,
-  isEditor,
-  onClose,
-  onOpenOrPreview,
-  onDownload,
-  onRename,
-  onMove,
-  onDelete,
-}: {
-  menu: ShareMenuState;
-  isEditor: boolean;
-  onClose: (restoreFocus?: boolean) => void;
-  onOpenOrPreview: (entry: FileEntry) => void;
-  onDownload: (entry: FileEntry) => void;
-  onRename: (entry: FileEntry) => void;
-  onMove: (entry: FileEntry) => void;
-  onDelete: (entry: FileEntry) => void;
-}) {
-  const menuRef = useRef<HTMLDivElement>(null);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-
-  useEffect(() => {
-    window.requestAnimationFrame(() => {
-      itemRefs.current[0]?.focus();
-    });
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!menuRef.current?.contains(target) && !menu.triggerEl.contains(target)) {
-        onClose(false);
-      }
-    };
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose(true);
-      }
-    };
-    const onScrollOrResize = () => onClose(false);
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    window.addEventListener("scroll", onScrollOrResize, true);
-    window.addEventListener("resize", onScrollOrResize);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("scroll", onScrollOrResize, true);
-      window.removeEventListener("resize", onScrollOrResize);
-    };
-  }, [menu.triggerEl, onClose]);
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const items = itemRefs.current.filter((el): el is HTMLButtonElement => el !== null);
-    if (items.length === 0) return;
-    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      items[(idx + 1) % items.length].focus();
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      items[(idx - 1 + items.length) % items.length].focus();
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      items[0].focus();
-    } else if (event.key === "End") {
-      event.preventDefault();
-      items[items.length - 1].focus();
-    }
-  };
-
-  const actions = [
-    {
-      key: "open",
-      label: menu.entry.kind === "dir" ? "Buka folder" : "Pratinjau",
-      Icon: menu.entry.kind === "dir" ? Folder : Eye,
-      danger: false,
-      onClick: () => onOpenOrPreview(menu.entry),
-    },
-    {
-      key: "download",
-      label: menu.entry.kind === "dir" ? "Unduh ZIP" : "Unduh",
-      Icon: Download,
-      danger: false,
-      onClick: () => onDownload(menu.entry),
-    },
-    ...(isEditor
-      ? [
-          {
-            key: "rename",
-            label: "Ubah Nama",
-            Icon: Pencil,
-            danger: false,
-            onClick: () => onRename(menu.entry),
-          },
-          {
-            key: "move",
-            label: "Pindahkan",
-            Icon: FolderInput,
-            danger: false,
-            onClick: () => onMove(menu.entry),
-          },
-          {
-            key: "delete",
-            label: "Hapus ke Sampah",
-            Icon: Trash2,
-            danger: true,
-            onClick: () => onDelete(menu.entry),
-          },
-        ]
-      : []),
-  ];
-
-  return (
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label={`Aksi untuk ${menu.entry.name}`}
-      onKeyDown={handleKeyDown}
-      style={{ top: menu.top, left: menu.left }}
-      className="fixed z-50 w-52 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-popover)]"
-    >
-      {actions.map((action, idx) => {
-        const Icon = action.Icon;
-        return (
-          <button
-            key={action.key}
-            ref={(el) => {
-              itemRefs.current[idx] = el;
-            }}
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              onClose(false);
-              action.onClick();
-            }}
-            className={cn(
-              "flex w-full min-h-[44px] sm:min-h-[34px] items-center gap-2.5 rounded-md px-2.5 text-left text-sm transition-colors focus:outline-none",
-              action.danger
-                ? "text-[var(--danger-soft-fg)] hover:bg-[var(--danger-soft)] focus:bg-[var(--danger-soft)]"
-                : "text-[var(--fg)] hover:bg-[var(--surface-elevated)] focus:bg-[var(--surface-elevated)]",
-            )}
-          >
-            <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{action.label}</span>
-          </button>
-        );
-      })}
-    </div>
-  );
 }
 
 function SingleFileShareView({
@@ -1499,11 +1257,72 @@ function FolderShareBrowser({
     }
   }, [listQuery.error, onAuthLost]);
 
+  const shareEntryMapRef = useRef<Map<string, FileEntry>>(new Map());
   const entries = useMemo<FileEntry[]>(() => listQuery.data?.entries ?? [], [listQuery.data?.entries]);
-  const selectedEntries = useMemo(
-    () => entries.filter((e) => selectedPaths.has(e.rel_path)),
-    [entries, selectedPaths],
+
+  useEffect(() => {
+    for (const entry of entries) {
+      shareEntryMapRef.current.set(entry.rel_path, entry);
+    }
+  }, [entries]);
+
+  const selectedEntries = useMemo(() => {
+    const sorted = [...selectedPaths].sort((a, b) => a.length - b.length);
+    const roots: string[] = [];
+    for (const p of sorted) {
+      if (!roots.some((root) => p.startsWith(`${root}/`))) {
+        roots.push(p);
+      }
+    }
+    return roots
+      .map((p) => shareEntryMapRef.current.get(p) ?? entries.find((e) => e.rel_path === p))
+      .filter((e): e is FileEntry => Boolean(e));
+  }, [entries, selectedPaths]);
+
+  const shareTreeRows = useMemo<TreeTableRow<FileEntry>[]>(
+    () =>
+      entries.map((entry) => ({
+        id: entry.rel_path,
+        data: entry,
+        hasChildren: entry.kind === "dir",
+      })),
+    [entries],
   );
+
+  const loadShareChildren = useCallback(
+    async (row: TreeTableRow<FileEntry>): Promise<TreeTableRow<FileEntry>[]> => {
+      const res = await queryClient.fetchQuery({
+        queryKey: ["share-files", share.token, "list", row.data.rel_path, sortField, sortDir],
+        queryFn: () => api.listShareFiles(share.token, row.data.rel_path, sortField, sortDir),
+      });
+      for (const child of res.entries) {
+        shareEntryMapRef.current.set(child.rel_path, child);
+      }
+      return res.entries.map((child) => ({
+        id: child.rel_path,
+        data: child,
+        hasChildren: child.kind === "dir",
+      }));
+    },
+    [queryClient, share.token, sortDir, sortField],
+  );
+
+  const shareTreeSort: TreeTableSort = {
+    columnId: sortField,
+    direction: sortDir === "asc" ? "ascending" : "descending",
+  };
+
+  const handleShareTreeSortChange = (next: TreeTableSort | null) => {
+    if (!next) {
+      setSortField("name");
+      setSortDir("asc");
+      return;
+    }
+    if (next.columnId === "name" || next.columnId === "size" || next.columnId === "modtime") {
+      setSortField(next.columnId);
+      setSortDir(next.direction === "ascending" ? "asc" : "desc");
+    }
+  };
   const allSelected = entries.length > 0 && selectedPaths.size === entries.length;
   const crumbs = splitShareBreadcrumbs(rootLabel, currentPath);
 
@@ -1528,20 +1347,7 @@ function FolderShareBrowser({
   const openMenu = (entry: FileEntry, triggerEl: HTMLButtonElement) => {
     setMenu((prev) => {
       if (prev && prev.entry.rel_path === entry.rel_path) return null;
-      const rect = triggerEl.getBoundingClientRect();
-      const menuWidth = 208;
-      const estimatedHeight = isEditor ? 240 : 108;
-      const padding = 8;
-      const left = Math.max(
-        padding,
-        Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - padding),
-      );
-      const spaceBelow = window.innerHeight - rect.bottom - padding;
-      const top =
-        spaceBelow < estimatedHeight && rect.top > estimatedHeight
-          ? Math.max(padding, rect.top - estimatedHeight)
-          : Math.min(window.innerHeight - estimatedHeight - padding, rect.bottom + 4);
-      return { entry, top: Math.max(padding, top), left, triggerEl };
+      return { entry, triggerEl };
     });
   };
 
@@ -1773,40 +1579,7 @@ function FolderShareBrowser({
               </Button>
             </div>
 
-            <div
-              role="group"
-              aria-label="Mode tampilan"
-              className="inline-flex rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-0.5"
-            >
-              <button
-                type="button"
-                aria-pressed={viewMode === "list"}
-                aria-label="Tampilan daftar"
-                onClick={() => setViewMode("list")}
-                className={cn(
-                  "inline-flex min-h-[40px] min-w-[40px] sm:min-h-[30px] sm:min-w-[30px] items-center justify-center rounded-md transition-colors",
-                  viewMode === "list"
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-soft-fg)]"
-                    : "text-[var(--fg-muted)] hover:text-[var(--fg)]",
-                )}
-              >
-                <List className="h-4 w-4" aria-hidden="true" />
-              </button>
-              <button
-                type="button"
-                aria-pressed={viewMode === "grid"}
-                aria-label="Tampilan grid"
-                onClick={() => setViewMode("grid")}
-                className={cn(
-                  "inline-flex min-h-[40px] min-w-[40px] sm:min-h-[30px] sm:min-w-[30px] items-center justify-center rounded-md transition-colors",
-                  viewMode === "grid"
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-soft-fg)]"
-                    : "text-[var(--fg-muted)] hover:text-[var(--fg)]",
-                )}
-              >
-                <LayoutGrid className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
+            <ViewModeToggle value={viewMode} onChange={setViewMode} />
           </div>
         </div>
       </div>
@@ -1862,39 +1635,19 @@ function FolderShareBrowser({
 
       {listQuery.isLoading ? (
         viewMode === "grid" ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
-            {Array.from({ length: 8 }).map((_, i) => (
-              <div
-                key={i}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3"
-              >
-                <Skeleton className="h-10 w-10 rounded-lg" />
-                <Skeleton className="h-4 w-3/4" />
-                <Skeleton className="h-3 w-1/2" />
-              </div>
-            ))}
-          </div>
+          <FileGridSkeleton />
         ) : (
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-2.5">
-            {Array.from({ length: 5 }).map((_, i) => (
-              <Skeleton key={i} className="h-11 w-full" />
-            ))}
-          </div>
+          <FileListSkeleton rows={5} />
         )
       ) : listQuery.isError ? (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-          <div className="flex items-start gap-2.5 text-sm text-[var(--danger-soft-fg)]">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>
-              {listQuery.error instanceof Error
-                ? listQuery.error.message
-                : "Gagal memuat daftar file."}
-            </span>
-          </div>
-          <Button variant="secondary" onClick={() => void listQuery.refetch()}>
-            Coba lagi
-          </Button>
-        </div>
+        <ErrorState
+          message={
+            listQuery.error instanceof Error
+              ? listQuery.error.message
+              : "Gagal memuat daftar file."
+          }
+          onRetry={() => void listQuery.refetch()}
+        />
       ) : entries.length === 0 ? (
         <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface)] px-6 py-14 text-center">
           <div className="mx-auto mb-3 inline-flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--surface-elevated)] text-[var(--fg-muted)]">
@@ -1953,7 +1706,7 @@ function FolderShareBrowser({
             </span>
           </div>
 
-          <ul className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
+          <ul className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3">
             {entries.map((entry) => {
               const { Icon, colorClass } = getEntryIcon(entry);
               const selected = selectedPaths.has(entry.rel_path);
@@ -2015,109 +1768,155 @@ function FolderShareBrowser({
           </ul>
         </div>
       ) : (
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-          <div className="hidden md:grid grid-cols-[40px_minmax(0,2fr)_110px_170px_44px] items-center gap-3 rounded-t-xl border-b border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-xs font-medium text-[var(--fg-muted)]">
-            <div className="flex items-center justify-center">
-              <input
-                type="checkbox"
-                checked={allSelected}
-                onChange={toggleSelectAll}
-                aria-label="Pilih semua item"
-                className="h-4 w-4 accent-[var(--accent)] cursor-pointer"
-              />
-            </div>
-            <span>Nama</span>
-            <span>Ukuran</span>
-            <span>Diubah</span>
-            <span className="sr-only">Aksi</span>
-          </div>
-
-          <ul className="divide-y divide-[var(--border)]">
-            {entries.map((entry, idx) => {
-              const { Icon, colorClass } = getEntryIcon(entry);
-              const selected = selectedPaths.has(entry.rel_path);
-              const isLast = idx === entries.length - 1;
-              return (
-                <li
-                  key={entry.rel_path}
-                  className={cn(
-                    "flex items-center gap-2 md:grid md:grid-cols-[40px_minmax(0,2fr)_110px_170px_44px] md:gap-3 px-2 sm:px-3 py-1.5 transition-colors",
-                    isLast && "rounded-b-xl",
-                    idx === 0 && "md:rounded-t-none rounded-t-xl",
-                    selected
-                      ? "bg-[var(--accent-soft)]/50"
-                      : "hover:bg-[var(--surface-elevated)]",
-                  )}
-                >
-                  <label className="inline-flex h-11 w-10 sm:h-9 shrink-0 cursor-pointer items-center justify-center rounded-md">
-                    <input
-                      type="checkbox"
-                      checked={selected}
-                      onChange={() => toggleSelect(entry.rel_path)}
-                      aria-label={`Pilih ${entry.name}`}
-                      className="h-4 w-4 accent-[var(--accent)] cursor-pointer"
-                    />
-                  </label>
-
-                  <button
-                    type="button"
-                    onClick={() => handleOpenOrPreview(entry)}
-                    className="flex min-h-[44px] sm:min-h-[40px] min-w-0 flex-1 items-center gap-3 text-left"
-                  >
-                    <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)]">
-                      <Icon className={cn("h-4 w-4", colorClass)} aria-hidden="true" />
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-medium text-[var(--fg)]">
-                        {entry.name}
+        <TreeTable<FileEntry>
+          key={`${share.token}:${currentPath}:${listQuery.dataUpdatedAt}`}
+          rows={shareTreeRows}
+          label="Daftar file dan folder dibagikan"
+          selectable
+          selected={[...selectedPaths]}
+          onSelectedChange={(ids) => setSelectedPaths(new Set(ids))}
+          sort={shareTreeSort}
+          onSortChange={handleShareTreeSortChange}
+          loadChildren={loadShareChildren}
+          rowLabel={(entry) => entry.name}
+          onRowActivate={(row) => handleOpenOrPreview(row.data)}
+          columns={
+            [
+              {
+                id: "name",
+                header: "Nama",
+                width: "minmax(0, 1fr)",
+                sortValue: (entry) => `${entry.kind === "dir" ? "0" : "1"}-${entry.name}`,
+                cell: (entry) => {
+                  const { Icon, colorClass } = getEntryIcon(entry);
+                  return (
+                    <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                      <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)]">
+                        <Icon className={cn("h-4 w-4", colorClass)} aria-hidden="true" />
                       </span>
-                      <span className="block truncate text-xs tabular-nums text-[var(--fg-muted)] md:hidden">
-                        {entry.kind === "dir"
-                          ? "Folder"
-                          : `${formatBytes(entry.size)} • ${formatDateTime(entry.mod_time)}`}
-                      </span>
-                    </span>
-                  </button>
-
-                  <span className="hidden md:block text-sm tabular-nums text-[var(--fg-muted)]">
-                    {entry.kind === "dir" ? "—" : formatBytes(entry.size)}
+                      <div className="min-w-0 flex-1">
+                        {entry.kind === "dir" ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleOpenOrPreview(entry);
+                            }}
+                            className="block max-w-full truncate text-left text-sm font-medium text-[var(--fg)] hover:text-[var(--accent)] hover:underline"
+                          >
+                            {entry.name}
+                          </button>
+                        ) : (
+                          <span className="block truncate text-sm font-medium text-[var(--fg)]">
+                            {entry.name}
+                          </span>
+                        )}
+                        <span className="block truncate text-xs tabular-nums text-[var(--fg-muted)] sm:hidden">
+                          {entry.kind === "dir" ? "Folder" : formatBytes(entry.size)}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                },
+              },
+              {
+                id: "size",
+                header: "Ukuran",
+                width: "120px",
+                align: "end",
+                hideBelow: 640,
+                sortValue: (entry) => (entry.kind === "dir" ? -1 : entry.size),
+                cell: (entry) => (
+                  <span className="text-sm tabular-nums text-[var(--fg-muted)]">
+                    {entry.kind === "dir" ? "-" : formatBytes(entry.size)}
                   </span>
-
-                  <span className="hidden md:block text-xs tabular-nums text-[var(--fg-muted)]">
+                ),
+              },
+              {
+                id: "modtime",
+                header: "Diubah",
+                width: "170px",
+                hideBelow: 768,
+                sortValue: (entry) => new Date(entry.mod_time).getTime() || 0,
+                cell: (entry) => (
+                  <span className="truncate text-xs tabular-nums text-[var(--fg-muted)]">
                     {formatDateTime(entry.mod_time)}
                   </span>
-
-                  <div className="flex shrink-0 items-center justify-end">
-                    <button
-                      type="button"
-                      aria-label={`Aksi untuk ${entry.name}`}
-                      aria-haspopup="menu"
-                      aria-expanded={menu?.entry.rel_path === entry.rel_path}
-                      onClick={(e) => openMenu(entry, e.currentTarget)}
-                      className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-lg text-[var(--fg-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--fg)]"
-                    >
-                      <MoreVertical className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-      )}
-
-      {menu && (
-        <ShareEntryActionMenu
-          menu={menu}
-          isEditor={isEditor}
-          onClose={closeMenu}
-          onOpenOrPreview={handleOpenOrPreview}
-          onDownload={handleDownloadSingle}
-          onRename={(entry) => setRenameEntry(entry)}
-          onMove={(entry) => setMoveEntries([entry])}
-          onDelete={(entry) => setDeleteEntries([entry])}
+                ),
+              },
+              {
+                id: "actions",
+                header: "",
+                width: "48px",
+                align: "end",
+                cell: (entry) => (
+                  <button
+                    type="button"
+                    aria-label={`Aksi untuk ${entry.name}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menu?.entry.rel_path === entry.rel_path}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openMenu(entry, e.currentTarget);
+                    }}
+                    className="inline-flex min-h-[38px] min-w-[38px] sm:min-h-[32px] sm:min-w-[32px] items-center justify-center rounded-lg text-[var(--fg-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--fg)]"
+                  >
+                    <MoreVertical className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                ),
+              },
+            ] satisfies TreeTableColumn<FileEntry>[]
+          }
         />
       )}
+
+      <ActionMenu
+        open={Boolean(menu)}
+        anchorEl={menu?.triggerEl ?? null}
+        ariaLabel={menu ? `Aksi untuk ${menu.entry.name}` : "Aksi item"}
+        items={
+          menu
+            ? ([
+                {
+                  key: "open",
+                  label: menu.entry.kind === "dir" ? "Buka folder" : "Pratinjau",
+                  Icon: menu.entry.kind === "dir" ? Folder : Eye,
+                  onSelect: () => handleOpenOrPreview(menu.entry),
+                },
+                {
+                  key: "download",
+                  label: menu.entry.kind === "dir" ? "Unduh ZIP" : "Unduh",
+                  Icon: Download,
+                  onSelect: () => handleDownloadSingle(menu.entry),
+                },
+                ...(isEditor
+                  ? [
+                      {
+                        key: "rename",
+                        label: "Ubah Nama",
+                        Icon: Pencil,
+                        onSelect: () => setRenameEntry(menu.entry),
+                      },
+                      {
+                        key: "move",
+                        label: "Pindahkan",
+                        Icon: FolderInput,
+                        onSelect: () => setMoveEntries([menu.entry]),
+                      },
+                      {
+                        key: "delete",
+                        label: "Hapus ke Sampah",
+                        Icon: Trash2,
+                        danger: true,
+                        onSelect: () => setDeleteEntries([menu.entry]),
+                      },
+                    ]
+                  : []),
+              ] satisfies ActionMenuItem[])
+            : []
+        }
+        onClose={closeMenu}
+      />
 
       <PreviewModal
         entry={previewEntry}

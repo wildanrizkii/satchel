@@ -5,6 +5,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"net"
 	"net/http"
@@ -1664,5 +1667,447 @@ func TestUploadRateLimitIPv6Slash64AndAtomicReserve(t *testing.T) {
 	env.handler.ServeHTTP(shareRec, shareReq)
 	if shareRec.Code != http.StatusTooManyRequests {
 		t.Fatalf("share upload init in same IPv6 /64 = %d, want 429", shareRec.Code)
+	}
+}
+
+func TestAuthProfileUpdateAndLoginByEmail(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.createUser("alice", "Alice", "user", "alice-pass-123", nil)
+	env.createUser("bob", "Bob", "user", "bob-pass-123", nil)
+
+	// Unauthenticated must be rejected with 401.
+	if rec := env.doJSON(http.MethodPatch, "/api/auth/profile", map[string]any{"display_name": "Anon"}, nil, nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth PATCH /api/auth/profile = %d, want 401", rec.Code)
+	}
+
+	aliceCookies := env.login("alice", "alice-pass-123")
+	bobCookies := env.login("bob", "bob-pass-123")
+
+	// Updating display_name alone does not require current_password.
+	rec := env.doJSON(http.MethodPatch, "/api/auth/profile", map[string]any{"display_name": "Alice Smith"}, aliceCookies, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("display_name update = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		User auth.User `json:"user"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode resp: %v", err)
+	}
+	if resp.User.DisplayName != "Alice Smith" {
+		t.Fatalf("display_name = %q, want Alice Smith", resp.User.DisplayName)
+	}
+
+	// Changing username or email without/wrong current_password returns 403 (never 401).
+	if rec := env.doJSON(http.MethodPatch, "/api/auth/profile", map[string]any{"email": "alice@example.com"}, aliceCookies, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("email update without password = %d, want 403", rec.Code)
+	}
+	if rec := env.doJSON(http.MethodPatch, "/api/auth/profile", map[string]any{
+		"username":         "alice2",
+		"current_password": "wrong-password",
+	}, aliceCookies, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("username update with wrong password = %d, want 403", rec.Code)
+	}
+
+	// Username containing @ is rejected with 400.
+	if rec := env.doJSON(http.MethodPatch, "/api/auth/profile", map[string]any{
+		"username":         "bob@example.com",
+		"current_password": "alice-pass-123",
+	}, aliceCookies, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("username with @ = %d, want 400", rec.Code)
+	}
+
+	// Valid username and email update succeeds and normalizes email.
+	rec = env.doJSON(http.MethodPatch, "/api/auth/profile", map[string]any{
+		"username":         "alice_s",
+		"email":            "Alice.Smith@Example.COM",
+		"current_password": "alice-pass-123",
+	}, aliceCookies, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("valid profile update = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode resp: %v", err)
+	}
+	if resp.User.Username != "alice_s" || resp.User.Email == nil || *resp.User.Email != "alice.smith@example.com" {
+		t.Fatalf("unexpected updated user: %+v", resp.User)
+	}
+
+	// Login with email (mixed case) succeeds.
+	emailLoginRec := env.doJSON(http.MethodPost, "/api/auth/login", map[string]any{
+		"username": "ALICE.SMITH@example.com",
+		"password": "alice-pass-123",
+	}, nil, nil)
+	if emailLoginRec.Code != http.StatusOK {
+		t.Fatalf("login by email = %d body=%s, want 200", emailLoginRec.Code, emailLoginRec.Body.String())
+	}
+
+	// Directory endpoint must never expose email.
+	dirRec := env.doJSON(http.MethodGet, "/api/users/directory?q=alice", nil, bobCookies, nil)
+	if dirRec.Code != http.StatusOK {
+		t.Fatalf("directory = %d, want 200", dirRec.Code)
+	}
+	if strings.Contains(dirRec.Body.String(), "alice.smith@example.com") || strings.Contains(dirRec.Body.String(), `"email"`) {
+		t.Fatalf("directory leaked email: %s", dirRec.Body.String())
+	}
+
+	// Duplicate username / email return 409.
+	if rec := env.doJSON(http.MethodPatch, "/api/auth/profile", map[string]any{
+		"username":         "ALICE_S",
+		"current_password": "bob-pass-123",
+	}, bobCookies, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate username = %d, want 409", rec.Code)
+	}
+	if rec := env.doJSON(http.MethodPatch, "/api/auth/profile", map[string]any{
+		"email":            "ALICE.SMITH@example.com",
+		"current_password": "bob-pass-123",
+	}, bobCookies, nil); rec.Code != http.StatusConflict {
+		t.Fatalf("duplicate email = %d, want 409", rec.Code)
+	}
+
+	// Empty email clears it to null.
+	rec = env.doJSON(http.MethodPatch, "/api/auth/profile", map[string]any{
+		"email":            "",
+		"current_password": "alice-pass-123",
+	}, aliceCookies, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("clear email = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode resp: %v", err)
+	}
+	if resp.User.Email != nil {
+		t.Fatalf("expected cleared email to be nil, got %q", *resp.User.Email)
+	}
+
+	// Audit log must record auth.profile.update without leaking password.
+	entries, _, err := env.audit.List(context.Background(), audit.Filter{Action: "auth.profile.update", Limit: 10})
+	if err != nil || len(entries) == 0 {
+		t.Fatalf("expected auth.profile.update audit entries, got len=%d err=%v", len(entries), err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Details, "alice-pass-123") || strings.Contains(e.Details, "wrong-password") {
+			t.Fatalf("audit details leaked password: %q", e.Details)
+		}
+	}
+}
+
+func TestAuthPasswordChangeKeepsCurrentSession(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.createUser("alice", "Alice", "user", "old-pass-123", nil)
+
+	desktopCookies := env.login("alice", "old-pass-123")
+	mobileCookies := env.login("alice", "old-pass-123")
+
+	// Wrong current password returns 403.
+	if rec := env.doJSON(http.MethodPost, "/api/auth/password", map[string]any{
+		"current_password": "wrong-pass",
+		"new_password":     "new-pass-12345",
+	}, desktopCookies, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("wrong current password = %d, want 403", rec.Code)
+	}
+
+	// Short new password returns 400.
+	if rec := env.doJSON(http.MethodPost, "/api/auth/password", map[string]any{
+		"current_password": "old-pass-123",
+		"new_password":     "short",
+	}, desktopCookies, nil); rec.Code != http.StatusBadRequest {
+		t.Fatalf("short new password = %d, want 400", rec.Code)
+	}
+
+	// Valid password change succeeds, keeps desktop session, revokes mobile session.
+	rec := env.doJSON(http.MethodPost, "/api/auth/password", map[string]any{
+		"current_password": "old-pass-123",
+		"new_password":     "new-pass-12345",
+	}, desktopCookies, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("password change = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+
+	if meDesktop := env.doJSON(http.MethodGet, "/api/auth/me", nil, desktopCookies, nil); meDesktop.Code != http.StatusOK {
+		t.Fatalf("desktop session after password change = %d, want 200", meDesktop.Code)
+	}
+	if meMobile := env.doJSON(http.MethodGet, "/api/auth/me", nil, mobileCookies, nil); meMobile.Code != http.StatusUnauthorized {
+		t.Fatalf("mobile session after password change = %d, want 401", meMobile.Code)
+	}
+
+	// Audit log must record auth.password.change without plaintext password.
+	entries, _, err := env.audit.List(context.Background(), audit.Filter{Action: "auth.password.change", Status: "ok", Limit: 5})
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 ok auth.password.change audit entry, got len=%d err=%v", len(entries), err)
+	}
+	if strings.Contains(entries[0].Details, "old-pass-123") || strings.Contains(entries[0].Details, "new-pass-12345") {
+		t.Fatalf("audit leaked password: %q", entries[0].Details)
+	}
+}
+
+func TestAuthProfilePasswordRateLimit(t *testing.T) {
+	env := newTestEnvWithLimiters(t, nil, auth.NewRateLimiter(10, 15*time.Minute), nil)
+	env.createUser("alice", "Alice", "user", "alice-pass-123", nil)
+	cookies := env.login("alice", "alice-pass-123")
+
+	for i := 0; i < 10; i++ {
+		rec := env.doJSON(http.MethodPost, "/api/auth/password", map[string]any{
+			"current_password": "wrong",
+			"new_password":     "new-pass-12345",
+		}, cookies, nil)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("attempt %d = %d, want 403", i+1, rec.Code)
+		}
+	}
+	rec := env.doJSON(http.MethodPost, "/api/auth/password", map[string]any{
+		"current_password": "alice-pass-123",
+		"new_password":     "new-pass-12345",
+	}, cookies, nil)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("11th attempt = %d, want 429", rec.Code)
+	}
+}
+
+func TestPublicShareMetaCapsRemainingByOwnerQuota(t *testing.T) {
+	env := newTestEnv(t, nil)
+	quota := int64(1000)
+	owner := env.createUser("alice", "Alice", "user", "alice-pass-123", &quota)
+	env.writeUserFile(owner.ID, "drop/hello.txt", make([]byte, 700))
+	if err := env.users.SetUsedBytes(context.Background(), owner.ID, 700); err != nil {
+		t.Fatalf("set used_bytes: %v", err)
+	}
+
+	maxUpload := int64(5000)
+	sh, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID:        owner.ID,
+		TargetRelPath:  "drop",
+		Mode:           shares.ModeToken,
+		Permission:     shares.PermUploader,
+		MaxUploadBytes: &maxUpload,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+
+	rec := env.doJSON(http.MethodGet, "/api/s/"+sh.Token, nil, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET meta = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var meta struct {
+		OwnerRemainingBytes *int64 `json:"owner_remaining_bytes"`
+		EffectiveRemaining  *int64 `json:"effective_remaining_upload_bytes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+		t.Fatalf("decode meta: %v", err)
+	}
+	if meta.OwnerRemainingBytes == nil || *meta.OwnerRemainingBytes != 300 {
+		t.Fatalf("owner_remaining_bytes = %v, want 300", meta.OwnerRemainingBytes)
+	}
+	if meta.EffectiveRemaining == nil || *meta.EffectiveRemaining != 300 {
+		t.Fatalf("effective_remaining_upload_bytes = %v, want 300", meta.EffectiveRemaining)
+	}
+
+	// Upload exceeding owner remaining (301 > 300) must be rejected with 507 even though share max is 5000.
+	uploadRec := env.doJSON(http.MethodPost, "/api/s/"+sh.Token+"/uploads", map[string]any{
+		"dest_rel_path": "",
+		"filename":      "too-big.bin",
+		"total_size":    301,
+	}, nil, nil)
+	if uploadRec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("upload exceeding owner quota = %d body=%s, want 507", uploadRec.Code, uploadRec.Body.String())
+	}
+}
+
+func TestPublicShareMetaRedactsWhenLocked(t *testing.T) {
+	env := newTestEnv(t, nil)
+	owner := env.createUser("alice", "Alice", "user", "alice-pass-123", nil)
+	env.writeUserFile(owner.ID, "secret/payroll.pdf", []byte("secret"))
+	maxUp := int64(2048)
+	maxFile := int64(1024)
+	sh, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID:          owner.ID,
+		TargetRelPath:    "secret",
+		Mode:             shares.ModeToken,
+		Permission:       shares.PermEditor,
+		Passcode:         "1234",
+		Label:            "Private label",
+		MaxUploadBytes:   &maxUp,
+		MaxFileSizeBytes: &maxFile,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+
+	rec := env.doJSON(http.MethodGet, "/api/s/"+sh.Token, nil, nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("locked meta = %d, want 200", rec.Code)
+	}
+	var meta map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+		t.Fatalf("decode meta: %v", err)
+	}
+	if meta["unlocked"] != false {
+		t.Fatalf("expected unlocked=false, got %v", meta["unlocked"])
+	}
+	if meta["target_name"] != "" || meta["label"] != "" {
+		t.Fatalf("locked meta leaked target_name/label: %+v", meta)
+	}
+	if meta["max_upload_bytes"] != nil || meta["max_file_size_bytes"] != nil {
+		t.Fatalf("locked meta leaked upload caps: %+v", meta)
+	}
+}
+
+func TestAdminDeleteUserRemovesFilesWhenRequested(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.createUser("admin", "Admin", "admin", "admin-pass-123", nil)
+	bob := env.createUser("bob", "Bob", "user", "bob-pass-123", nil)
+	env.writeUserFile(bob.ID, "doc.txt", []byte("hello"))
+	userDir := filepath.Join(env.cfg.DataDir, "files", "users", bob.ID)
+
+	adminCookies := env.login("admin", "admin-pass-123")
+	rec := env.doJSON(http.MethodDelete, "/api/admin/users/"+bob.ID+"?delete_files=1", nil, adminCookies, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete user with files = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if _, err := os.Stat(userDir); !os.IsNotExist(err) {
+		t.Fatalf("expected user dir %s to be deleted, err=%v", userDir, err)
+	}
+}
+
+func TestAuthSessionsListAndRevoke(t *testing.T) {
+	env := newTestEnv(t, nil)
+	env.createUser("alice", "Alice", "user", "alice-pass-123", nil)
+
+	desktop := env.login("alice", "alice-pass-123")
+	mobile := env.login("alice", "alice-pass-123")
+
+	rec := env.doJSON(http.MethodGet, "/api/auth/sessions", nil, desktop, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list sessions = %d, want 200", rec.Code)
+	}
+	var resp struct {
+		Sessions []auth.SessionInfo `json:"sessions"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode sessions: %v", err)
+	}
+	if len(resp.Sessions) != 2 {
+		t.Fatalf("got %d sessions, want 2", len(resp.Sessions))
+	}
+	var otherID string
+	for _, s := range resp.Sessions {
+		if !s.Current {
+			otherID = s.ID
+		}
+	}
+	if otherID == "" {
+		t.Fatal("expected one non-current session")
+	}
+
+	delRec := env.doJSON(http.MethodDelete, "/api/auth/sessions/"+otherID, nil, desktop, nil)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("revoke session = %d, want 200", delRec.Code)
+	}
+	if me := env.doJSON(http.MethodGet, "/api/auth/me", nil, mobile, nil); me.Code != http.StatusUnauthorized {
+		t.Fatalf("revoked mobile session = %d, want 401", me.Code)
+	}
+	if me := env.doJSON(http.MethodGet, "/api/auth/me", nil, desktop, nil); me.Code != http.StatusOK {
+		t.Fatalf("current desktop session = %d, want 200", me.Code)
+	}
+}
+
+func TestFilesThumbStarredAndRecent(t *testing.T) {
+	env := newTestEnv(t, nil)
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-123", nil)
+	cookies := env.login("alice", "alice-pass-123")
+
+	// Write a tiny valid PNG image.
+	var buf bytes.Buffer
+	img := image.NewRGBA(image.Rect(0, 0, 16, 16))
+	img.Set(0, 0, color.RGBA{R: 200, G: 100, B: 50, A: 255})
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	env.writeUserFile(alice.ID, "photo.png", buf.Bytes())
+
+	// Thumbnail returns JPEG bytes.
+	thumbRec := env.doJSON(http.MethodGet, "/api/files/thumb?path=photo.png", nil, cookies, nil)
+	if thumbRec.Code != http.StatusOK {
+		t.Fatalf("thumb = %d body=%s, want 200", thumbRec.Code, thumbRec.Body.String())
+	}
+	if ct := thumbRec.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("thumb Content-Type = %q, want image/jpeg", ct)
+	}
+
+	// Star photo.png and list starred.
+	starRec := env.doJSON(http.MethodPost, "/api/files/star", map[string]any{"path": "photo.png", "starred": true}, cookies, nil)
+	if starRec.Code != http.StatusOK {
+		t.Fatalf("star = %d body=%s, want 200", starRec.Code, starRec.Body.String())
+	}
+	starredRec := env.doJSON(http.MethodGet, "/api/files/starred", nil, cookies, nil)
+	if starredRec.Code != http.StatusOK || !strings.Contains(starredRec.Body.String(), "photo.png") {
+		t.Fatalf("starred list = %d body=%s, want photo.png", starredRec.Code, starredRec.Body.String())
+	}
+
+	// Preview records photo.png in recent_files.
+	prevRec := env.doJSON(http.MethodGet, "/api/files/preview?path=photo.png", nil, cookies, nil)
+	if prevRec.Code != http.StatusOK {
+		t.Fatalf("preview = %d, want 200", prevRec.Code)
+	}
+	recentRec := env.doJSON(http.MethodGet, "/api/files/recent", nil, cookies, nil)
+	if recentRec.Code != http.StatusOK || !strings.Contains(recentRec.Body.String(), "photo.png") {
+		t.Fatalf("recent list = %d body=%s, want photo.png", recentRec.Code, recentRec.Body.String())
+	}
+
+	// File SHA-256 hash endpoint returns valid 64-hex digest.
+	hashRec := env.doJSON(http.MethodGet, "/api/files/hash?path=photo.png", nil, cookies, nil)
+	if hashRec.Code != http.StatusOK {
+		t.Fatalf("hash = %d body=%s, want 200", hashRec.Code, hashRec.Body.String())
+	}
+	var hashResp struct {
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(hashRec.Body.Bytes(), &hashResp); err != nil {
+		t.Fatalf("decode hash resp: %v", err)
+	}
+	if len(hashResp.SHA256) != 64 {
+		t.Fatalf("sha256 len = %d, want 64 (%q)", len(hashResp.SHA256), hashResp.SHA256)
+	}
+}
+
+func TestStorageSummaryCategorizesFiles(t *testing.T) {
+	env := newTestEnv(t, nil)
+	quota := int64(10_000)
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-123", &quota)
+	cookies := env.login("alice", "alice-pass-123")
+
+	env.writeUserFile(alice.ID, "pic/a.jpg", make([]byte, 500))
+	env.writeUserFile(alice.ID, "docs/report.pdf", make([]byte, 1200))
+	env.writeUserFile(alice.ID, "code/main.go", make([]byte, 300))
+
+	rec := env.doJSON(http.MethodGet, "/api/storage/summary", nil, cookies, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("storage summary = %d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		TotalBytes   int64 `json:"total_bytes"`
+		QuotaBytes   int64 `json:"quota_bytes"`
+		TotalFiles   int   `json:"total_files"`
+		TotalFolders int   `json:"total_folders"`
+		Categories   []struct {
+			Key   string `json:"key"`
+			Bytes int64  `json:"bytes"`
+			Count int    `json:"count"`
+		} `json:"categories"`
+		LargestFiles []struct {
+			RelPath  string `json:"rel_path"`
+			Category string `json:"category"`
+			Size     int64  `json:"size"`
+		} `json:"largest_files"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if resp.TotalBytes != 2000 || resp.TotalFiles != 3 || resp.TotalFolders != 3 || resp.QuotaBytes != 10_000 {
+		t.Fatalf("unexpected summary totals: %+v", resp)
+	}
+	if len(resp.LargestFiles) != 3 || resp.LargestFiles[0].RelPath != "docs/report.pdf" || resp.LargestFiles[0].Category != "documents" {
+		t.Fatalf("unexpected largest files: %+v", resp.LargestFiles)
 	}
 }

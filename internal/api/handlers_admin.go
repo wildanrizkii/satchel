@@ -5,11 +5,14 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"time"
 
 	"satchel/internal/audit"
 	"satchel/internal/auth"
+	"satchel/internal/storage"
 )
 
 func (s *server) registerAdminRoutes(mux *http.ServeMux) {
@@ -117,12 +120,26 @@ func (s *server) handleAdminUsersDelete(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "cannot delete your own account")
 		return
 	}
+	deleteFilesParam := r.URL.Query().Get("delete_files")
+	deleteFiles := deleteFilesParam == "1" || deleteFilesParam == "true"
 	if err := s.users.DeleteUser(r.Context(), id); err != nil {
 		writeAuthAdminErr(w, err)
 		return
 	}
-	s.logAudit(r.Context(), admin.ID, "", "admin.user.delete", "ok", s.clientIP(r), "", id)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	details := id
+	if deleteFiles {
+		if err := storage.ValidateEntryName(id); err == nil {
+			userFilesDir := filepath.Join(s.cfg.DataDir, "files", "users", id)
+			userThumbsDir := filepath.Join(s.cfg.DataDir, "thumbs", id)
+			if err := os.RemoveAll(userFilesDir); err != nil {
+				log.Printf("remove deleted user files %s: %v", id, err)
+			}
+			_ = os.RemoveAll(userThumbsDir)
+			details = id + " (files deleted)"
+		}
+	}
+	s.logAudit(r.Context(), admin.ID, "", "admin.user.delete", "ok", s.clientIP(r), "", details)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "files_deleted": deleteFiles})
 }
 
 func (s *server) handleAdminStorageRecalculate(w http.ResponseWriter, r *http.Request) {

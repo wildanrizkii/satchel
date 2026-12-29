@@ -54,6 +54,8 @@ type server struct {
 	sessions *auth.SessionStore
 	loginRL   *auth.RateLimiter
 	loginIPRL *auth.RateLimiter
+	pwRL      *auth.RateLimiter
+	pwIPRL    *auth.RateLimiter
 	shareRL   *auth.RateLimiter
 	shareIPRL *auth.RateLimiter
 	uploadRL  *auth.RateLimiter
@@ -85,6 +87,8 @@ func NewHandler(d Deps) http.Handler {
 		sessions: d.Sessions,
 		loginRL:   loginRL,
 		loginIPRL: auth.NewRateLimiter(100, 15*time.Minute),
+		pwRL:      auth.NewRateLimiter(10, 15*time.Minute),
+		pwIPRL:    auth.NewRateLimiter(100, 15*time.Minute),
 		shareRL:   shareRL,
 		shareIPRL: auth.NewRateLimiter(100, 15*time.Minute),
 		uploadRL:  uploadRL,
@@ -97,6 +101,7 @@ func NewHandler(d Deps) http.Handler {
 	mux := http.NewServeMux()
 	s.registerAuthRoutes(mux)
 	s.registerFileRoutes(mux)
+	s.registerFeatureRoutes(mux)
 	s.registerShareRoutes(mux)
 	s.registerAdminRoutes(mux)
 	mux.HandleFunc("/", s.handleFallback)
@@ -265,10 +270,13 @@ func (s *server) getTrashRetentionDays(ctx context.Context) int {
 }
 
 func (s *server) getDefaultQuotaBytes(ctx context.Context) int64 {
-	raw := s.getSettingString(ctx, "default_quota_bytes", "-1")
+	raw := s.getSettingString(ctx, "default_quota_bytes", "")
+	if raw == "" {
+		return db.DefaultUserQuotaBytes
+	}
 	n, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
-		return -1
+		return db.DefaultUserQuotaBytes
 	}
 	return n
 }

@@ -1,6 +1,5 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  AlertCircle,
   ArrowDown,
   ArrowUp,
   Check,
@@ -8,25 +7,17 @@ import {
   Copy,
   Download,
   Eye,
-  File as FileIcon,
-  FileArchive,
-  FileAudio,
-  FileCode2,
-  FileImage,
-  FileSpreadsheet,
-  FileText,
-  FileVideo,
   Folder,
   FolderInput,
   FolderPlus,
   FolderUp,
-  LayoutGrid,
-  List,
   Loader2,
   MoreVertical,
   Pencil,
   Search,
   Share2,
+  Star,
+  StarOff,
   Trash2,
   X,
 } from "lucide-react";
@@ -37,10 +28,10 @@ import {
   useRef,
   useState,
   type DragEvent,
-  type KeyboardEvent,
 } from "react";
 import { toast } from "sonner";
 import { api } from "../../lib/api";
+import { createFoldersAndEnqueue, extractDroppedItems } from "../../lib/folderUpload";
 import { formatBytes, formatDateTime } from "../../lib/format";
 import { cn } from "../../lib/utils";
 import type { FileEntry, SortDirection, SortField } from "../../types";
@@ -51,12 +42,22 @@ import {
 } from "../features/FileContextModals";
 import { PreviewModal } from "../features/PreviewModal";
 import { ShareDialog, type ShareDialogTarget } from "../features/ShareDialog";
+import { ActionMenu, type ActionMenuItem } from "../ui/ActionMenu";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Select, type SelectOption } from "../ui/Select";
-import { Skeleton } from "../ui/Skeleton";
+import { FileGridSkeleton, FileListSkeleton } from "../ui/Skeleton";
+import { EmptyState, ErrorState } from "../ui/StateBlock";
+import { EntryVisual } from "../ui/ThumbIcon";
+import {
+  TreeTable,
+  type TreeTableColumn,
+  type TreeTableRow,
+  type TreeTableSort,
+} from "../ui/TreeTable";
+import { ViewModeToggle, type ViewMode } from "../ui/ViewModeToggle";
 
-type ViewMode = "list" | "grid";
+const INTERNAL_DRAG_MIME = "application/x-satchel-paths";
 
 const VIEW_MODE_KEY = "satchel:drive-view-mode";
 
@@ -74,56 +75,6 @@ function getInitialViewMode(): ViewMode {
   } catch {
     return "list";
   }
-}
-
-function getEntryIcon(entry: FileEntry) {
-  if (entry.kind === "dir") return { Icon: Folder, colorClass: "text-[var(--accent)]" };
-  const ext = entry.name.includes(".")
-    ? entry.name.slice(entry.name.lastIndexOf(".")).toLowerCase()
-    : "";
-  if ([".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".svg", ".ico"].includes(ext)) {
-    return { Icon: FileImage, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".mp4", ".webm", ".mov", ".m4v", ".ogv"].includes(ext)) {
-    return { Icon: FileVideo, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".mp3", ".wav", ".ogg", ".m4a", ".aac", ".flac", ".opus"].includes(ext)) {
-    return { Icon: FileAudio, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".zip", ".tar", ".gz", ".7z", ".rar", ".bz2", ".xz"].includes(ext)) {
-    return { Icon: FileArchive, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".csv", ".xls", ".xlsx", ".ods"].includes(ext)) {
-    return { Icon: FileSpreadsheet, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if (
-    [
-      ".js",
-      ".mjs",
-      ".ts",
-      ".tsx",
-      ".jsx",
-      ".go",
-      ".py",
-      ".rs",
-      ".json",
-      ".yaml",
-      ".yml",
-      ".toml",
-      ".html",
-      ".htm",
-      ".xml",
-      ".css",
-      ".sql",
-      ".sh",
-    ].includes(ext)
-  ) {
-    return { Icon: FileCode2, colorClass: "text-[var(--fg-muted)]" };
-  }
-  if ([".pdf", ".txt", ".md", ".doc", ".docx", ".odt"].includes(ext)) {
-    return { Icon: FileText, colorClass: "text-[var(--fg-muted)]" };
-  }
-  return { Icon: FileIcon, colorClass: "text-[var(--fg-muted)]" };
 }
 
 function splitBreadcrumbs(relPath: string): Array<{ label: string; path: string }> {
@@ -155,6 +106,17 @@ function triggerBlobDownload(blob: Blob, filename: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+function filterTopLevelPaths(paths: Iterable<string>): string[] {
+  const sorted = [...new Set(paths)].sort((a, b) => a.length - b.length);
+  const roots: string[] = [];
+  for (const p of sorted) {
+    if (!roots.some((root) => p.startsWith(`${root}/`))) {
+      roots.push(p);
+    }
+  }
+  return roots;
+}
+
 function triggerUrlDownload(url: string, filename: string) {
   const anchor = document.createElement("a");
   anchor.href = url;
@@ -166,172 +128,7 @@ function triggerUrlDownload(url: string, filename: string) {
 
 interface MenuState {
   entry: FileEntry;
-  top: number;
-  left: number;
   triggerEl: HTMLButtonElement;
-}
-
-function EntryActionMenu({
-  menu,
-  onClose,
-  onOpenOrPreview,
-  onDownload,
-  onShare,
-  onRename,
-  onMove,
-  onCopy,
-  onDelete,
-}: {
-  menu: MenuState;
-  onClose: (restoreFocus?: boolean) => void;
-  onOpenOrPreview: (entry: FileEntry) => void;
-  onDownload: (entry: FileEntry) => void;
-  onShare: (entry: FileEntry) => void;
-  onRename: (entry: FileEntry) => void;
-  onMove: (entry: FileEntry) => void;
-  onCopy: (entry: FileEntry) => void;
-  onDelete: (entry: FileEntry) => void;
-}) {
-  const menuRef = useRef<HTMLDivElement>(null);
-  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-
-  useEffect(() => {
-    window.requestAnimationFrame(() => {
-      itemRefs.current[0]?.focus();
-    });
-    const onPointerDown = (event: PointerEvent) => {
-      const target = event.target as Node;
-      if (!menuRef.current?.contains(target) && !menu.triggerEl.contains(target)) {
-        onClose(false);
-      }
-    };
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onClose(true);
-      }
-    };
-    const onScrollOrResize = () => onClose(false);
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    window.addEventListener("scroll", onScrollOrResize, true);
-    window.addEventListener("resize", onScrollOrResize);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("scroll", onScrollOrResize, true);
-      window.removeEventListener("resize", onScrollOrResize);
-    };
-  }, [menu.triggerEl, onClose]);
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const items = itemRefs.current.filter((el): el is HTMLButtonElement => el !== null);
-    if (items.length === 0) return;
-    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      items[(idx + 1) % items.length].focus();
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      items[(idx - 1 + items.length) % items.length].focus();
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      items[0].focus();
-    } else if (event.key === "End") {
-      event.preventDefault();
-      items[items.length - 1].focus();
-    }
-  };
-
-  const actions = [
-    {
-      key: "open",
-      label: menu.entry.kind === "dir" ? "Buka folder" : "Pratinjau",
-      Icon: menu.entry.kind === "dir" ? Folder : Eye,
-      danger: false,
-      onClick: () => onOpenOrPreview(menu.entry),
-    },
-    {
-      key: "download",
-      label: "Unduh",
-      Icon: Download,
-      danger: false,
-      onClick: () => onDownload(menu.entry),
-    },
-    {
-      key: "share",
-      label: "Bagikan",
-      Icon: Share2,
-      danger: false,
-      onClick: () => onShare(menu.entry),
-    },
-    {
-      key: "rename",
-      label: "Ubah Nama",
-      Icon: Pencil,
-      danger: false,
-      onClick: () => onRename(menu.entry),
-    },
-    {
-      key: "move",
-      label: "Pindahkan",
-      Icon: FolderInput,
-      danger: false,
-      onClick: () => onMove(menu.entry),
-    },
-    {
-      key: "copy",
-      label: "Salin",
-      Icon: Copy,
-      danger: false,
-      onClick: () => onCopy(menu.entry),
-    },
-    {
-      key: "delete",
-      label: "Hapus ke Sampah",
-      Icon: Trash2,
-      danger: true,
-      onClick: () => onDelete(menu.entry),
-    },
-  ];
-
-  return (
-    <div
-      ref={menuRef}
-      role="menu"
-      aria-label={`Aksi untuk ${menu.entry.name}`}
-      onKeyDown={handleKeyDown}
-      style={{ top: menu.top, left: menu.left }}
-      className="fixed z-50 w-52 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-popover)]"
-    >
-      {actions.map((action, idx) => {
-        const Icon = action.Icon;
-        return (
-          <button
-            key={action.key}
-            ref={(el) => {
-              itemRefs.current[idx] = el;
-            }}
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              onClose(false);
-              action.onClick();
-            }}
-            className={cn(
-              "flex w-full min-h-[44px] sm:min-h-[34px] items-center gap-2.5 rounded-md px-2.5 text-left text-sm transition-colors focus:outline-none",
-              action.danger
-                ? "text-[var(--danger-soft-fg)] hover:bg-[var(--danger-soft)] focus:bg-[var(--danger-soft)]"
-                : "text-[var(--fg)] hover:bg-[var(--surface-elevated)] focus:bg-[var(--surface-elevated)]",
-            )}
-          >
-            <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{action.label}</span>
-          </button>
-        );
-      })}
-    </div>
-  );
 }
 
 export interface DriveViewProps {
@@ -342,6 +139,7 @@ export interface DriveViewProps {
   onUploadFiles: (files: FileList | File[], destPath: string) => void;
   onOpenNewFolder: () => void;
   onOpenUploadPicker: () => void;
+  onOpenUploadFolder?: () => void;
   baseUrl?: string;
 }
 
@@ -353,6 +151,7 @@ export function DriveView({
   onUploadFiles,
   onOpenNewFolder,
   onOpenUploadPicker,
+  onOpenUploadFolder,
   baseUrl,
 }: DriveViewProps) {
   const [viewMode, setViewMode] = useState<ViewMode>(getInitialViewMode);
@@ -360,6 +159,7 @@ export function DriveView({
   const [sortDir, setSortDir] = useState<SortDirection>("asc");
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(new Set());
   const [isDragging, setIsDragging] = useState(false);
+  const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
   const [isDownloadingZip, setIsDownloadingZip] = useState(false);
   const [menu, setMenu] = useState<MenuState | null>(null);
 
@@ -372,7 +172,9 @@ export function DriveView({
   } | null>(null);
   const [deleteEntries, setDeleteEntries] = useState<FileEntry[]>([]);
 
+  const queryClient = useQueryClient();
   const dragDepthRef = useRef(0);
+  const entryMapRef = useRef<Map<string, FileEntry>>(new Map());
   const isSearching = searchQuery.trim().length > 0;
 
   useEffect(() => {
@@ -386,6 +188,7 @@ export function DriveView({
   useEffect(() => {
     setSelectedPaths(new Set());
     setMenu(null);
+    entryMapRef.current.clear();
   }, [currentPath, searchQuery]);
 
   const listQuery = useQuery({
@@ -400,6 +203,42 @@ export function DriveView({
     enabled: isSearching,
   });
 
+  const starredQuery = useQuery({
+    queryKey: ["files", "starred"],
+    queryFn: () => api.listStarred(),
+  });
+
+  const starredSet = useMemo(
+    () => new Set((starredQuery.data?.entries ?? []).map((e) => e.rel_path)),
+    [starredQuery.data?.entries],
+  );
+
+  const starMutation = useMutation({
+    mutationFn: ({ path, starred }: { path: string; starred: boolean }) =>
+      api.setStarred(path, starred),
+    onSuccess: (res) => {
+      void queryClient.invalidateQueries({ queryKey: ["files", "starred"] });
+      toast.success(res.starred ? "Ditambahkan ke Berbintang." : "Dihapus dari Berbintang.");
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Gagal memperbarui bintang.");
+    },
+  });
+
+  const moveInternalMutation = useMutation({
+    mutationFn: ({ paths, destDir }: { paths: string[]; destDir: string }) =>
+      api.move(paths, destDir),
+    onSuccess: (_res, vars) => {
+      void queryClient.invalidateQueries({ queryKey: ["files"] });
+      void queryClient.invalidateQueries({ queryKey: ["shares"] });
+      setSelectedPaths(new Set());
+      toast.success(`${vars.paths.length} item berhasil dipindahkan.`);
+    },
+    onError: (err) => {
+      toast.error(err instanceof Error ? err.message : "Gagal memindahkan item.");
+    },
+  });
+
   const activeQuery = isSearching ? searchResultsQuery : listQuery;
   const entries = useMemo<FileEntry[]>(() => {
     if (isSearching) {
@@ -408,10 +247,65 @@ export function DriveView({
     return listQuery.data?.entries ?? [];
   }, [isSearching, listQuery.data?.entries, searchResultsQuery.data?.entries]);
 
-  const selectedEntries = useMemo(
-    () => entries.filter((e) => selectedPaths.has(e.rel_path)),
-    [entries, selectedPaths],
+  useEffect(() => {
+    for (const entry of entries) {
+      entryMapRef.current.set(entry.rel_path, entry);
+    }
+  }, [entries]);
+
+  const selectedEntries = useMemo(() => {
+    const roots = filterTopLevelPaths(selectedPaths);
+    return roots
+      .map((p) => entryMapRef.current.get(p) ?? entries.find((e) => e.rel_path === p))
+      .filter((e): e is FileEntry => Boolean(e));
+  }, [entries, selectedPaths]);
+
+  const treeRows = useMemo<TreeTableRow<FileEntry>[]>(
+    () =>
+      entries.map((entry) => ({
+        id: entry.rel_path,
+        data: entry,
+        hasChildren: !isSearching && entry.kind === "dir",
+      })),
+    [entries, isSearching],
   );
+
+  const loadDriveChildren = useCallback(
+    async (row: TreeTableRow<FileEntry>): Promise<TreeTableRow<FileEntry>[]> => {
+      const res = await queryClient.fetchQuery({
+        queryKey: ["files", "list", row.data.rel_path, sortField, sortDir],
+        queryFn: () => api.listFiles(row.data.rel_path, sortField, sortDir),
+      });
+      for (const child of res.entries) {
+        entryMapRef.current.set(child.rel_path, child);
+      }
+      return res.entries.map((child) => ({
+        id: child.rel_path,
+        data: child,
+        hasChildren: child.kind === "dir",
+      }));
+    },
+    [queryClient, sortDir, sortField],
+  );
+
+  const treeSort: TreeTableSort | null = isSearching
+    ? null
+    : {
+        columnId: sortField,
+        direction: sortDir === "asc" ? "ascending" : "descending",
+      };
+
+  const handleTreeSortChange = (next: TreeTableSort | null) => {
+    if (!next) {
+      setSortField("name");
+      setSortDir("asc");
+      return;
+    }
+    if (next.columnId === "name" || next.columnId === "size" || next.columnId === "modtime") {
+      setSortField(next.columnId);
+      setSortDir(next.direction === "ascending" ? "asc" : "desc");
+    }
+  };
 
   const allSelected = entries.length > 0 && selectedPaths.size === entries.length;
   const crumbs = splitBreadcrumbs(currentPath);
@@ -430,20 +324,7 @@ export function DriveView({
       if (prev && prev.entry.rel_path === entry.rel_path) {
         return null;
       }
-      const rect = triggerEl.getBoundingClientRect();
-      const menuWidth = 208;
-      const estimatedHeight = 324;
-      const padding = 8;
-      const left = Math.max(
-        padding,
-        Math.min(rect.right - menuWidth, window.innerWidth - menuWidth - padding),
-      );
-      const spaceBelow = window.innerHeight - rect.bottom - padding;
-      const top =
-        spaceBelow < estimatedHeight && rect.top > estimatedHeight
-          ? Math.max(padding, rect.top - estimatedHeight)
-          : Math.min(window.innerHeight - estimatedHeight - padding, rect.bottom + 4);
-      return { entry, top: Math.max(padding, top), left, triggerEl };
+      return { entry, triggerEl };
     });
   };
 
@@ -500,6 +381,7 @@ export function DriveView({
   };
 
   const handleDragEnter = (event: DragEvent<HTMLDivElement>) => {
+    if (event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return;
     if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
     dragDepthRef.current += 1;
@@ -507,12 +389,14 @@ export function DriveView({
   };
 
   const handleDragOver = (event: DragEvent<HTMLDivElement>) => {
+    if (event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return;
     if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "copy";
   };
 
   const handleDragLeave = (event: DragEvent<HTMLDivElement>) => {
+    if (event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return;
     if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
     dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
@@ -522,22 +406,222 @@ export function DriveView({
   };
 
   const handleDrop = (event: DragEvent<HTMLDivElement>) => {
+    if (event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return;
     if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
     dragDepthRef.current = 0;
     setIsDragging(false);
-    if (event.dataTransfer.files.length > 0) {
-      onUploadFiles(event.dataTransfer.files, currentPath);
+    void extractDroppedItems(event.dataTransfer)
+      .then((items) => {
+        if (items.length === 0) return;
+        const hasDirs = items.some((i) => i.relDir.length > 0);
+        if (!hasDirs) {
+          onUploadFiles(
+            items.map((i) => i.file),
+            currentPath,
+          );
+          return;
+        }
+        return createFoldersAndEnqueue(
+          items,
+          currentPath,
+          (parent, name) => api.mkdir(parent, name),
+          (files, dest) => onUploadFiles(files, dest),
+        ).then(() => {
+          void queryClient.invalidateQueries({ queryKey: ["files"] });
+        });
+      })
+      .catch((err) => {
+        toast.error(err instanceof Error ? err.message : "Gagal memproses folder yang di-drop.");
+      });
+  };
+
+  const handleInternalDragStart = (event: DragEvent<HTMLElement>, entry: FileEntry) => {
+    if (isSearching) {
+      event.preventDefault();
+      return;
+    }
+    const paths = selectedPaths.has(entry.rel_path)
+      ? filterTopLevelPaths(selectedPaths)
+      : [entry.rel_path];
+    event.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify(paths));
+    event.dataTransfer.effectAllowed = "move";
+  };
+
+  const canDropOnFolder = (targetDir: string, paths: string[]) => {
+    const cleanTarget = targetDir.replace(/^\/+|\/+$/g, "");
+    return !paths.some((src) => {
+      const cleanSrc = src.replace(/^\/+|\/+$/g, "");
+      if (!cleanSrc) return true;
+      if (cleanTarget === cleanSrc || cleanTarget.startsWith(`${cleanSrc}/`)) return true;
+      const slash = cleanSrc.lastIndexOf("/");
+      const parent = slash === -1 ? "" : cleanSrc.slice(0, slash);
+      return parent === cleanTarget;
+    });
+  };
+
+  const handleFolderDragOver = (event: DragEvent<HTMLElement>, targetDir: string) => {
+    if (!event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    event.dataTransfer.dropEffect = "move";
+    setDropTargetPath(targetDir);
+  };
+
+  const handleFolderDragLeave = (event: DragEvent<HTMLElement>, targetDir: string) => {
+    if (!event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return;
+    if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+    setDropTargetPath((prev) => (prev === targetDir ? null : prev));
+  };
+
+  const handleFolderDrop = (event: DragEvent<HTMLElement>, targetDir: string) => {
+    if (!event.dataTransfer.types.includes(INTERNAL_DRAG_MIME)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    setDropTargetPath(null);
+    try {
+      const raw = event.dataTransfer.getData(INTERNAL_DRAG_MIME);
+      const paths = JSON.parse(raw) as unknown;
+      if (!Array.isArray(paths) || paths.length === 0) return;
+      const validPaths = paths.filter((p): p is string => typeof p === "string");
+      if (validPaths.length === 0 || !canDropOnFolder(targetDir, validPaths)) return;
+      moveInternalMutation.mutate({ paths: validPaths, destDir: targetDir });
+    } catch {
+      // Ignore malformed drag payload.
     }
   };
+
+  // Drive keyboard shortcuts: Delete, F2, Ctrl/Cmd+A, Enter, Space.
+  useEffect(() => {
+    const anyModalOpen =
+      Boolean(previewEntry) ||
+      Boolean(shareTarget) ||
+      Boolean(renameEntry) ||
+      Boolean(moveCopyState) ||
+      deleteEntries.length > 0;
+    if (anyModalOpen) return;
+
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable ||
+          target.closest('[role="dialog"]') ||
+          target.closest('[role="menu"]') ||
+          target.closest('[role="treegrid"]'))
+      ) {
+        return;
+      }
+
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "a") {
+        if (entries.length === 0) return;
+        event.preventDefault();
+        setSelectedPaths(new Set(entries.map((e) => e.rel_path)));
+        return;
+      }
+      if (event.key === "Delete" && selectedEntries.length > 0) {
+        event.preventDefault();
+        setDeleteEntries(selectedEntries);
+        return;
+      }
+      if (event.key === "F2" && selectedEntries.length === 1) {
+        event.preventDefault();
+        setRenameEntry(selectedEntries[0]);
+        return;
+      }
+      if (event.key === "Enter" && selectedEntries.length === 1) {
+        event.preventDefault();
+        handleOpenOrPreview(selectedEntries[0]);
+        return;
+      }
+      if (
+        event.key === " " &&
+        selectedEntries.length === 1 &&
+        selectedEntries[0].kind === "file"
+      ) {
+        event.preventDefault();
+        setPreviewEntry(selectedEntries[0]);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   const currentFolderName = currentPath
     ? currentPath.split("/").filter(Boolean).pop() || currentPath
     : "Drive Saya";
 
+  const actionMenuItems: ActionMenuItem[] = menu
+    ? [
+        {
+          key: "open",
+          label: menu.entry.kind === "dir" ? "Buka folder" : "Pratinjau",
+          Icon: menu.entry.kind === "dir" ? Folder : Eye,
+          onSelect: () => handleOpenOrPreview(menu.entry),
+        },
+        {
+          key: "download",
+          label: "Unduh",
+          Icon: Download,
+          onSelect: () => handleDownloadSingle(menu.entry),
+        },
+        {
+          key: "star",
+          label: starredSet.has(menu.entry.rel_path)
+            ? "Hapus dari Berbintang"
+            : "Tambahkan ke Berbintang",
+          Icon: starredSet.has(menu.entry.rel_path) ? StarOff : Star,
+          onSelect: () =>
+            starMutation.mutate({
+              path: menu.entry.rel_path,
+              starred: !starredSet.has(menu.entry.rel_path),
+            }),
+        },
+        {
+          key: "share",
+          label: "Bagikan",
+          Icon: Share2,
+          onSelect: () =>
+            setShareTarget({
+              relPath: menu.entry.rel_path,
+              name: menu.entry.name,
+              kind: menu.entry.kind,
+            }),
+        },
+        {
+          key: "rename",
+          label: "Ubah Nama",
+          Icon: Pencil,
+          onSelect: () => setRenameEntry(menu.entry),
+        },
+        {
+          key: "move",
+          label: "Pindahkan",
+          Icon: FolderInput,
+          onSelect: () => setMoveCopyState({ mode: "move", entries: [menu.entry] }),
+        },
+        {
+          key: "copy",
+          label: "Salin",
+          Icon: Copy,
+          onSelect: () => setMoveCopyState({ mode: "copy", entries: [menu.entry] }),
+        },
+        {
+          key: "delete",
+          label: "Hapus ke Sampah",
+          Icon: Trash2,
+          danger: true,
+          onSelect: () => setDeleteEntries([menu.entry]),
+        },
+      ]
+    : [];
+
   return (
     <div
-      className="relative mx-auto max-w-6xl min-h-[calc(100dvh-7rem)] view-enter space-y-4"
+      className="relative w-full min-h-[calc(100dvh-7rem)] view-enter space-y-4"
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -589,11 +673,19 @@ export function DriveView({
                 ) : (
                   <button
                     type="button"
+                    onDragOver={(e) => handleFolderDragOver(e, crumb.path)}
+                    onDragLeave={(e) => handleFolderDragLeave(e, crumb.path)}
+                    onDrop={(e) => handleFolderDrop(e, crumb.path)}
                     onClick={() => {
                       onClearSearch();
                       onNavigatePath(crumb.path);
                     }}
-                    className="min-h-[44px] sm:min-h-[34px] rounded-lg px-2 text-sm sm:text-base font-medium text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)] transition-colors truncate max-w-[200px]"
+                    className={cn(
+                      "min-h-[44px] sm:min-h-[34px] rounded-lg px-2 text-sm sm:text-base font-medium transition-colors truncate max-w-[200px]",
+                      dropTargetPath === crumb.path
+                        ? "bg-[var(--accent-soft)] text-[var(--accent-soft-fg)] ring-2 ring-[var(--accent)] ring-dashed"
+                        : "text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)]",
+                    )}
                   >
                     {crumb.label}
                   </button>
@@ -629,40 +721,7 @@ export function DriveView({
             </div>
           )}
 
-          <div
-            role="group"
-            aria-label="Mode tampilan"
-            className="inline-flex rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-0.5"
-          >
-            <button
-              type="button"
-              aria-pressed={viewMode === "list"}
-              aria-label="Tampilan daftar"
-              onClick={() => setViewMode("list")}
-              className={cn(
-                "inline-flex min-h-[40px] min-w-[40px] sm:min-h-[30px] sm:min-w-[30px] items-center justify-center rounded-md transition-colors",
-                viewMode === "list"
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-soft-fg)]"
-                  : "text-[var(--fg-muted)] hover:text-[var(--fg)]",
-              )}
-            >
-              <List className="h-4 w-4" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              aria-pressed={viewMode === "grid"}
-              aria-label="Tampilan grid"
-              onClick={() => setViewMode("grid")}
-              className={cn(
-                "inline-flex min-h-[40px] min-w-[40px] sm:min-h-[30px] sm:min-w-[30px] items-center justify-center rounded-md transition-colors",
-                viewMode === "grid"
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-soft-fg)]"
-                  : "text-[var(--fg-muted)] hover:text-[var(--fg)]",
-              )}
-            >
-              <LayoutGrid className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
+          <ViewModeToggle value={viewMode} onChange={setViewMode} />
         </div>
       </div>
 
@@ -750,58 +809,38 @@ export function DriveView({
 
       {activeQuery.isLoading ? (
         viewMode === "grid" ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
-            {Array.from({ length: 8 }).map((_, i) => (
-              <div
-                key={i}
-                className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-3"
-              >
-                <Skeleton className="h-10 w-10 rounded-lg" />
-                <Skeleton className="h-4 w-3/4" />
-                <Skeleton className="h-3 w-1/2" />
-              </div>
-            ))}
-          </div>
+          <FileGridSkeleton />
         ) : (
-          <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4 space-y-2.5">
-            {Array.from({ length: 6 }).map((_, i) => (
-              <Skeleton key={i} className="h-11 w-full" />
-            ))}
-          </div>
+          <FileListSkeleton />
         )
       ) : activeQuery.isError ? (
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5">
-          <div className="flex items-start gap-2.5 text-sm text-[var(--danger-soft-fg)]">
-            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>
-              {activeQuery.error instanceof Error
-                ? activeQuery.error.message
-                : "Gagal memuat daftar file."}
-            </span>
-          </div>
-          <Button variant="secondary" onClick={() => void activeQuery.refetch()}>
-            Coba lagi
-          </Button>
-        </div>
+        <ErrorState
+          message={
+            activeQuery.error instanceof Error
+              ? activeQuery.error.message
+              : "Gagal memuat daftar file."
+          }
+          onRetry={() => void activeQuery.refetch()}
+        />
       ) : entries.length === 0 ? (
-        <div className="rounded-xl border border-dashed border-[var(--border-strong)] bg-[var(--surface)] px-6 py-14 text-center">
-          <div className="mx-auto mb-3 inline-flex h-12 w-12 items-center justify-center rounded-xl bg-[var(--surface-elevated)] text-[var(--fg-muted)]">
-            {isSearching ? (
+        <EmptyState
+          dashed
+          className="py-14"
+          icon={
+            isSearching ? (
               <Search className="h-5 w-5" aria-hidden="true" />
             ) : (
               <Folder className="h-5 w-5" aria-hidden="true" />
-            )}
-          </div>
-          <p className="text-sm font-semibold text-[var(--fg)]">
-            {isSearching ? "Tidak ada file yang cocok" : "Folder ini masih kosong"}
-          </p>
-          <p className="mt-1 text-sm text-[var(--fg-muted)]">
-            {isSearching
+            )
+          }
+          title={isSearching ? "Tidak ada file yang cocok" : "Folder ini masih kosong"}
+          description={
+            isSearching
               ? "Coba kata kunci lain atau bersihkan pencarian untuk kembali ke folder."
-              : "Tarik dan lepas file ke area ini, atau gunakan tombol di bawah."}
-          </p>
-          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-            {isSearching ? (
+              : "Tarik dan lepas file ke area ini, atau gunakan tombol di bawah."
+          }
+          actions={
+            isSearching ? (
               <Button variant="secondary" onClick={onClearSearch}>
                 Bersihkan pencarian
               </Button>
@@ -815,10 +854,16 @@ export function DriveView({
                   <FolderUp className="h-4 w-4" aria-hidden="true" />
                   Unggah file
                 </Button>
+                {onOpenUploadFolder && (
+                  <Button variant="secondary" onClick={onOpenUploadFolder}>
+                    <FolderPlus className="h-4 w-4" aria-hidden="true" />
+                    Unggah folder
+                  </Button>
+                )}
               </>
-            )}
-          </div>
-        </div>
+            )
+          }
+        />
       ) : viewMode === "grid" ? (
         <div className="space-y-2.5">
           <div className="flex items-center justify-between px-1">
@@ -845,18 +890,38 @@ export function DriveView({
             </span>
           </div>
 
-          <ul className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3">
+          <ul className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 2xl:grid-cols-6 gap-3">
             {entries.map((entry) => {
-              const { Icon, colorClass } = getEntryIcon(entry);
               const selected = selectedPaths.has(entry.rel_path);
+              const isStarred = starredSet.has(entry.rel_path);
+              const isDropHere = entry.kind === "dir" && dropTargetPath === entry.rel_path;
               return (
                 <li
                   key={entry.rel_path}
+                  draggable={!isSearching}
+                  onDragStart={(e) => handleInternalDragStart(e, entry)}
+                  onDragOver={
+                    entry.kind === "dir"
+                      ? (e) => handleFolderDragOver(e, entry.rel_path)
+                      : undefined
+                  }
+                  onDragLeave={
+                    entry.kind === "dir"
+                      ? (e) => handleFolderDragLeave(e, entry.rel_path)
+                      : undefined
+                  }
+                  onDrop={
+                    entry.kind === "dir"
+                      ? (e) => handleFolderDrop(e, entry.rel_path)
+                      : undefined
+                  }
                   className={cn(
                     "group relative flex flex-col rounded-xl border bg-[var(--surface)] transition-colors",
-                    selected
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)]/40"
-                      : "border-[var(--border)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-elevated)]",
+                    isDropHere
+                      ? "border-dashed border-[var(--accent)] bg-[var(--accent-soft)]/50 ring-2 ring-[var(--accent)]"
+                      : selected
+                        ? "border-[var(--accent)] bg-[var(--accent-soft)]/40"
+                        : "border-[var(--border)] hover:border-[var(--border-strong)] hover:bg-[var(--surface-elevated)]",
                   )}
                 >
                   <div className="flex items-center justify-between px-2 pt-2">
@@ -886,15 +951,24 @@ export function DriveView({
                     onClick={() => handleOpenOrPreview(entry)}
                     className="flex flex-1 flex-col items-start gap-2.5 px-3 pb-3.5 pt-1 text-left min-w-0"
                   >
-                    <span className="inline-flex h-10 w-10 items-center justify-center rounded-lg bg-[var(--surface-muted)]">
-                      <Icon className={cn("h-5 w-5", colorClass)} aria-hidden="true" />
-                    </span>
+                    <EntryVisual
+                      name={entry.name}
+                      relPath={entry.rel_path}
+                      kind={entry.kind}
+                      variant="card"
+                    />
                     <div className="w-full min-w-0">
                       <p
-                        className="truncate text-sm font-medium text-[var(--fg)]"
+                        className="flex items-center gap-1.5 text-sm font-medium text-[var(--fg)]"
                         title={entry.name}
                       >
-                        {entry.name}
+                        <span className="truncate">{entry.name}</span>
+                        {isStarred && (
+                          <Star
+                            className="h-3.5 w-3.5 shrink-0 fill-[var(--accent)] text-[var(--accent)]"
+                            aria-label="Berbintang"
+                          />
+                        )}
                       </p>
                       <p className="mt-0.5 truncate text-xs tabular-nums text-[var(--fg-muted)]">
                         {isSearching
@@ -911,119 +985,153 @@ export function DriveView({
           </ul>
         </div>
       ) : (
-        <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-          <div className="hidden md:grid grid-cols-[40px_minmax(0,2fr)_110px_170px_44px] items-center gap-3 rounded-t-xl border-b border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-xs font-medium text-[var(--fg-muted)]">
-            <div className="flex items-center justify-center">
-              <input
-                type="checkbox"
-                checked={allSelected}
-                onChange={toggleSelectAll}
-                aria-label="Pilih semua item"
-                className="h-4 w-4 accent-[var(--accent)] cursor-pointer"
-              />
-            </div>
-            <span>Nama</span>
-            <span>Ukuran</span>
-            <span>Diubah</span>
-            <span className="sr-only">Aksi</span>
-          </div>
-
-          <ul className="divide-y divide-[var(--border)]">
-            {entries.map((entry, idx) => {
-              const { Icon, colorClass } = getEntryIcon(entry);
-              const selected = selectedPaths.has(entry.rel_path);
-              const isLast = idx === entries.length - 1;
-              return (
-                <li
-                  key={entry.rel_path}
-                  className={cn(
-                    "flex items-center gap-2 md:grid md:grid-cols-[40px_minmax(0,2fr)_110px_170px_44px] md:gap-3 px-2 sm:px-3 py-1.5 transition-colors",
-                    isLast && "rounded-b-xl",
-                    idx === 0 && "md:rounded-t-none rounded-t-xl",
-                    selected
-                      ? "bg-[var(--accent-soft)]/50"
-                      : "hover:bg-[var(--surface-elevated)]",
-                  )}
-                >
-                  <label className="inline-flex h-11 w-10 sm:h-9 shrink-0 cursor-pointer items-center justify-center rounded-md">
-                    <input
-                      type="checkbox"
-                      checked={selected}
-                      onChange={() => toggleSelect(entry.rel_path)}
-                      aria-label={`Pilih ${entry.name}`}
-                      className="h-4 w-4 accent-[var(--accent)] cursor-pointer"
-                    />
-                  </label>
-
-                  <button
-                    type="button"
-                    onClick={() => handleOpenOrPreview(entry)}
-                    className="flex min-h-[44px] sm:min-h-[40px] min-w-0 flex-1 items-center gap-3 text-left"
-                  >
-                    <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)]">
-                      <Icon className={cn("h-4 w-4", colorClass)} aria-hidden="true" />
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-medium text-[var(--fg)]">
-                        {entry.name}
-                      </span>
-                      <span className="block truncate text-xs tabular-nums text-[var(--fg-muted)] md:hidden">
-                        {isSearching
-                          ? parentFolderLabel(entry.rel_path)
-                          : entry.kind === "dir"
-                            ? "Folder"
-                            : `${formatBytes(entry.size)} • ${formatDateTime(entry.mod_time)}`}
-                      </span>
-                      {isSearching && (
-                        <span className="hidden md:block truncate font-mono text-xs text-[var(--fg-muted)]">
-                          {parentFolderLabel(entry.rel_path)}
-                        </span>
+        <TreeTable<FileEntry>
+          key={`${currentPath}:${searchQuery.trim()}:${listQuery.dataUpdatedAt}`}
+          rows={treeRows}
+          label="Daftar file dan folder"
+          selectable
+          selected={[...selectedPaths]}
+          onSelectedChange={(ids) => setSelectedPaths(new Set(ids))}
+          sort={treeSort}
+          onSortChange={isSearching ? undefined : handleTreeSortChange}
+          loadChildren={isSearching ? undefined : loadDriveChildren}
+          rowLabel={(entry) => entry.name}
+          onRowActivate={(row) => handleOpenOrPreview(row.data)}
+          columns={
+            [
+              {
+                id: "name",
+                header: "Nama",
+                width: "minmax(0, 1fr)",
+                sortValue: (entry) => `${entry.kind === "dir" ? "0" : "1"}-${entry.name}`,
+                cell: (entry) => {
+                  const isStarred = starredSet.has(entry.rel_path);
+                  const isDropHere = entry.kind === "dir" && dropTargetPath === entry.rel_path;
+                  return (
+                    <div
+                      draggable={!isSearching}
+                      onDragStart={(e) => handleInternalDragStart(e, entry)}
+                      onDragOver={
+                        entry.kind === "dir"
+                          ? (e) => handleFolderDragOver(e, entry.rel_path)
+                          : undefined
+                      }
+                      onDragLeave={
+                        entry.kind === "dir"
+                          ? (e) => handleFolderDragLeave(e, entry.rel_path)
+                          : undefined
+                      }
+                      onDrop={
+                        entry.kind === "dir"
+                          ? (e) => handleFolderDrop(e, entry.rel_path)
+                          : undefined
+                      }
+                      className={cn(
+                        "flex min-w-0 flex-1 items-center gap-2.5 rounded-lg py-0.5 transition-colors",
+                        isDropHere && "bg-[var(--accent-soft)] ring-1 ring-dashed ring-[var(--accent)] px-1",
                       )}
-                    </span>
-                  </button>
-
-                  <span className="hidden md:block text-sm tabular-nums text-[var(--fg-muted)]">
-                    {entry.kind === "dir" ? "—" : formatBytes(entry.size)}
+                    >
+                      <EntryVisual name={entry.name} relPath={entry.rel_path} kind={entry.kind} />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          {entry.kind === "dir" ? (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenOrPreview(entry);
+                              }}
+                              className="block max-w-full truncate text-left text-sm font-medium text-[var(--fg)] hover:text-[var(--accent)] hover:underline"
+                            >
+                              {entry.name}
+                            </button>
+                          ) : (
+                            <span className="block truncate text-sm font-medium text-[var(--fg)]">
+                              {entry.name}
+                            </span>
+                          )}
+                          {isStarred && (
+                            <Star
+                              className="h-3.5 w-3.5 shrink-0 fill-[var(--accent)] text-[var(--accent)]"
+                              aria-label="Berbintang"
+                            />
+                          )}
+                        </div>
+                        <span className="block truncate text-xs tabular-nums text-[var(--fg-muted)] sm:hidden">
+                          {isSearching
+                            ? parentFolderLabel(entry.rel_path)
+                            : entry.kind === "dir"
+                              ? "Folder"
+                              : formatBytes(entry.size)}
+                        </span>
+                        {isSearching && (
+                          <span className="hidden sm:block truncate font-mono text-xs text-[var(--fg-muted)]">
+                            {parentFolderLabel(entry.rel_path)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  );
+                },
+              },
+              {
+                id: "size",
+                header: "Ukuran",
+                width: "120px",
+                align: "end",
+                hideBelow: 640,
+                sortValue: (entry) => (entry.kind === "dir" ? -1 : entry.size),
+                cell: (entry) => (
+                  <span className="text-sm tabular-nums text-[var(--fg-muted)]">
+                    {entry.kind === "dir" ? "-" : formatBytes(entry.size)}
                   </span>
-
-                  <span className="hidden md:block text-xs tabular-nums text-[var(--fg-muted)]">
+                ),
+              },
+              {
+                id: "modtime",
+                header: "Diubah",
+                width: "170px",
+                hideBelow: 768,
+                sortValue: (entry) => new Date(entry.mod_time).getTime() || 0,
+                cell: (entry) => (
+                  <span className="truncate text-xs tabular-nums text-[var(--fg-muted)]">
                     {formatDateTime(entry.mod_time)}
                   </span>
-
-                  <div className="flex shrink-0 items-center justify-end">
-                    <button
-                      type="button"
-                      aria-label={`Aksi untuk ${entry.name}`}
-                      aria-haspopup="menu"
-                      aria-expanded={menu?.entry.rel_path === entry.rel_path}
-                      onClick={(e) => openMenu(entry, e.currentTarget)}
-                      className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-lg text-[var(--fg-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--fg)]"
-                    >
-                      <MoreVertical className="h-4 w-4" aria-hidden="true" />
-                    </button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
-        </div>
-      )}
-
-      {menu && (
-        <EntryActionMenu
-          menu={menu}
-          onClose={closeMenu}
-          onOpenOrPreview={handleOpenOrPreview}
-          onDownload={handleDownloadSingle}
-          onShare={(entry) =>
-            setShareTarget({ relPath: entry.rel_path, name: entry.name, kind: entry.kind })
+                ),
+              },
+              {
+                id: "actions",
+                header: "",
+                width: "48px",
+                align: "end",
+                cell: (entry) => (
+                  <button
+                    type="button"
+                    aria-label={`Aksi untuk ${entry.name}`}
+                    aria-haspopup="menu"
+                    aria-expanded={menu?.entry.rel_path === entry.rel_path}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      openMenu(entry, e.currentTarget);
+                    }}
+                    className="inline-flex min-h-[38px] min-w-[38px] sm:min-h-[32px] sm:min-w-[32px] items-center justify-center rounded-lg text-[var(--fg-muted)] hover:bg-[var(--surface-muted)] hover:text-[var(--fg)]"
+                  >
+                    <MoreVertical className="h-4 w-4" aria-hidden="true" />
+                  </button>
+                ),
+              },
+            ] satisfies TreeTableColumn<FileEntry>[]
           }
-          onRename={(entry) => setRenameEntry(entry)}
-          onMove={(entry) => setMoveCopyState({ mode: "move", entries: [entry] })}
-          onCopy={(entry) => setMoveCopyState({ mode: "copy", entries: [entry] })}
-          onDelete={(entry) => setDeleteEntries([entry])}
         />
       )}
+
+      <ActionMenu
+        open={Boolean(menu)}
+        anchorEl={menu?.triggerEl ?? null}
+        ariaLabel={menu ? `Aksi untuk ${menu.entry.name}` : "Aksi item"}
+        items={actionMenuItems}
+        onClose={closeMenu}
+      />
 
       <PreviewModal
         entry={previewEntry}

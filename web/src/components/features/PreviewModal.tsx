@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  Copy,
   Download,
   ExternalLink,
   File as FileIcon,
@@ -12,8 +13,9 @@ import {
   Share2,
 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { toast } from "sonner";
 import { api } from "../../lib/api";
-import { formatBytes, formatDateTime } from "../../lib/format";
+import { copyTextToClipboard, formatBytes, formatDateTime } from "../../lib/format";
 import type { FileEntry } from "../../types";
 import { Button } from "../ui/Button";
 import { Dialog, DialogContent } from "../ui/Dialog";
@@ -100,6 +102,11 @@ export function PreviewModal({
 }: PreviewModalProps) {
   const [showRawText, setShowRawText] = useState(false);
   const [mediaError, setMediaError] = useState(false);
+  const [hashState, setHashState] = useState<{
+    loading: boolean;
+    value: string | null;
+    error: string | null;
+  }>({ loading: false, value: null, error: null });
   const [textState, setTextState] = useState<{
     loading: boolean;
     content: string;
@@ -115,11 +122,39 @@ export function PreviewModal({
   const getPreviewUrlRef = useRef(getPreviewUrl);
   getPreviewUrlRef.current = getPreviewUrl;
 
+  const shouldFetchHash = Boolean(entry && entry.kind === "file" && getPreviewUrl === api.getFilePreviewUrl);
+
   useEffect(() => {
     setShowRawText(false);
     setMediaError(false);
     setTextState({ loading: false, content: "", truncated: false, error: null });
+    setHashState({ loading: false, value: null, error: null });
   }, [entryRelPath]);
+
+  useEffect(() => {
+    if (!entryRelPath || !shouldFetchHash) return;
+    const controller = new AbortController();
+    let active = true;
+    setHashState({ loading: true, value: null, error: null });
+    api
+      .getFileHash(entryRelPath, controller.signal)
+      .then((res) => {
+        if (!active) return;
+        setHashState({ loading: false, value: res.sha256, error: null });
+      })
+      .catch((err) => {
+        if (!active || (err instanceof DOMException && err.name === "AbortError")) return;
+        setHashState({
+          loading: false,
+          value: null,
+          error: err instanceof Error ? err.message : "Gagal menghitung hash.",
+        });
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [entryRelPath, shouldFetchHash]);
 
   useEffect(() => {
     if (entryRelPath === null || !shouldFetchText) return;
@@ -397,6 +432,40 @@ export function PreviewModal({
                     <dt className="text-xs text-[var(--fg-muted)]">Tipe</dt>
                     <dd className="mt-0.5 break-all font-mono text-xs text-[var(--fg-muted)]">
                       {entry.mime_type}
+                    </dd>
+                  </div>
+                )}
+                {shouldFetchHash && (
+                  <div>
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-xs text-[var(--fg-muted)]">SHA-256</dt>
+                      {hashState.value && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            void copyTextToClipboard(hashState.value!).then((ok) => {
+                              if (ok) toast.success("Hash SHA-256 disalin.");
+                              else toast.error("Gagal menyalin hash.");
+                            });
+                          }}
+                          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] transition-colors"
+                        >
+                          <Copy className="h-3 w-3" aria-hidden="true" />
+                          Salin
+                        </button>
+                      )}
+                    </div>
+                    <dd className="mt-0.5 break-all font-mono text-[11px] leading-snug text-[var(--fg)]">
+                      {hashState.loading ? (
+                        <span className="inline-flex items-center gap-1.5 text-[var(--fg-muted)]">
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                          Menghitung...
+                        </span>
+                      ) : hashState.error ? (
+                        <span className="text-[var(--fg-muted)]">{hashState.error}</span>
+                      ) : (
+                        hashState.value || "-"
+                      )}
                     </dd>
                   </div>
                 )}

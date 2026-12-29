@@ -1,4 +1,4 @@
-import { AlertCircle, Eye, EyeOff, Moon, Sun } from "lucide-react";
+import { Moon, Sun } from "lucide-react";
 import { useState, type FormEvent } from "react";
 import { ApiError, api } from "../../lib/api";
 import type { ThemeMode } from "../../lib/theme";
@@ -6,7 +6,9 @@ import { sanitizeNextPath } from "../../lib/utils";
 import type { AuthSession } from "../../types";
 import { Button } from "../ui/Button";
 import { Input, Label } from "../ui/Input";
+import { PasswordInput } from "../ui/PasswordInput";
 import { SatchelLogo } from "../ui/SatchelLogo";
+import { InlineAlert } from "../ui/StateBlock";
 
 interface LoginViewProps {
   nextParam: string | null;
@@ -18,7 +20,6 @@ interface LoginViewProps {
 export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginViewProps) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
-  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -28,7 +29,7 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
     event.preventDefault();
     const trimmedUser = username.trim();
     if (!trimmedUser || !password) {
-      setError("Masukkan nama pengguna dan kata sandi.");
+      setError("Masukkan username atau email dan kata sandi.");
       return;
     }
 
@@ -40,7 +41,7 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 401) {
-          setError("Nama pengguna atau kata sandi salah.");
+          setError("Username/email atau kata sandi salah.");
         } else if (err.status === 429) {
           setError("Terlalu banyak percobaan masuk. Coba lagi beberapa saat.");
         } else {
@@ -86,62 +87,43 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             <div className="space-y-1.5">
-              <Label htmlFor="login-username">Nama pengguna</Label>
+              <Label htmlFor="login-username">Username atau email</Label>
               <Input
                 id="login-username"
                 name="username"
                 type="text"
                 autoComplete="username"
+                autoCorrect="off"
+                autoCapitalize="none"
+                spellCheck={false}
+                enterKeyHint="next"
                 autoFocus
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
                 disabled={submitting}
                 hasError={Boolean(error)}
-                placeholder="username"
+                placeholder="username atau nama@contoh.com"
+                className="text-base sm:text-sm"
               />
             </div>
 
             <div className="space-y-1.5">
               <Label htmlFor="login-password">Kata sandi</Label>
-              <div className="relative">
-                <Input
-                  id="login-password"
-                  name="password"
-                  type={showPassword ? "text" : "password"}
-                  autoComplete="current-password"
-                  required
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  disabled={submitting}
-                  hasError={Boolean(error)}
-                  className="pr-11"
-                />
-                <button
-                  type="button"
-                  aria-label={showPassword ? "Sembunyikan kata sandi" : "Tampilkan kata sandi"}
-                  aria-pressed={showPassword}
-                  onClick={() => setShowPassword((prev) => !prev)}
-                  className="absolute right-0 top-0 inline-flex h-full w-11 items-center justify-center rounded-r-lg text-[var(--fg-muted)] hover:text-[var(--fg)]"
-                >
-                  {showPassword ? (
-                    <EyeOff className="h-4 w-4" aria-hidden="true" />
-                  ) : (
-                    <Eye className="h-4 w-4" aria-hidden="true" />
-                  )}
-                </button>
-              </div>
+              <PasswordInput
+                id="login-password"
+                name="password"
+                autoComplete="current-password"
+                enterKeyHint="done"
+                required
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                disabled={submitting}
+                hasError={Boolean(error)}
+              />
             </div>
 
-            {error && (
-              <div
-                role="alert"
-                className="flex items-start gap-2 rounded-lg border border-[var(--danger)]/30 bg-[var(--danger-soft)] px-3 py-2.5 text-sm text-[var(--danger-soft-fg)]"
-              >
-                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{error}</span>
-              </div>
-            )}
+            {error && <InlineAlert>{error}</InlineAlert>}
 
             <Button type="submit" variant="primary" size="lg" disabled={submitting} className="w-full">
               {submitting ? "Memproses..." : "Masuk"}

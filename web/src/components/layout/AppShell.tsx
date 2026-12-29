@@ -1,16 +1,18 @@
+import { useQuery } from "@tanstack/react-query";
 import {
+  Clock,
   FolderUp,
   FolderPlus,
   HardDrive,
-  LogOut,
   Menu,
-  Moon,
   Plus,
   Search,
   Share2,
   Shield,
-  Sun,
+  Star,
   Trash2,
+  Upload,
+  UserCog,
   Users,
   X,
 } from "lucide-react";
@@ -19,19 +21,31 @@ import {
   useRef,
   useState,
   type FormEvent,
-  type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
 } from "react";
+import { api } from "../../lib/api";
+import { getEntryIcon } from "../../lib/fileIcons";
 import { formatBytes } from "../../lib/format";
-import type { ThemeMode } from "../../lib/theme";
+import type { ThemePreference } from "../../lib/theme";
 import { cn } from "../../lib/utils";
-import type { User } from "../../types";
+import type { FileEntry, User } from "../../types";
+import { ActionMenu, type ActionMenuItem } from "../ui/ActionMenu";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { SatchelLogo } from "../ui/SatchelLogo";
+import { UserMenu, type UserMenuItem } from "../ui/UserMenu";
 
-export type AppRouteKey = "drive" | "shared-with-me" | "shared-by-me" | "trash" | "admin";
+export type AppRouteKey =
+  | "drive"
+  | "recent"
+  | "starred"
+  | "storage"
+  | "shared-with-me"
+  | "shared-by-me"
+  | "trash"
+  | "admin"
+  | "profile";
 
 interface NavItem {
   key: AppRouteKey;
@@ -43,6 +57,8 @@ interface NavItem {
 
 const NAV_ITEMS: NavItem[] = [
   { key: "drive", href: "/", label: "Drive Saya", icon: HardDrive },
+  { key: "recent", href: "/recent", label: "Terbaru", icon: Clock },
+  { key: "starred", href: "/starred", label: "Berbintang", icon: Star },
   {
     key: "shared-with-me",
     href: "/shared-with-me",
@@ -59,30 +75,26 @@ const NAV_ITEMS: NavItem[] = [
   { key: "admin", href: "/admin", label: "Admin", icon: Shield, adminOnly: true },
 ];
 
+const SIDEBAR_STARRED_LIMIT = 4;
+const SIDEBAR_RECENT_LIMIT = 4;
+
 export interface AppShellProps {
   user: User;
   effectiveQuotaBytes: number;
   activeRoute: AppRouteKey;
   onNavigate: (path: string) => void;
+  onQuickOpenFile?: (entry: FileEntry) => void;
   onLogout: () => void;
   isLoggingOut?: boolean;
-  theme: ThemeMode;
-  onToggleTheme: () => void;
+  themePreference: ThemePreference;
+  onThemePreferenceChange: (theme: ThemePreference) => void;
   searchValue: string;
   onSearchChange: (value: string) => void;
   onSearchSubmit: (value: string) => void;
   onNewFolder?: () => void;
   onUploadFiles?: () => void;
+  onUploadFolder?: () => void;
   children: ReactNode;
-}
-
-function getInitials(displayName: string, username: string): string {
-  const source = (displayName || username || "?").trim();
-  const parts = source.split(/\s+/).filter(Boolean);
-  if (parts.length >= 2) {
-    return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
-  }
-  return source.slice(0, 2).toUpperCase();
 }
 
 export function AppShell({
@@ -90,32 +102,61 @@ export function AppShell({
   effectiveQuotaBytes,
   activeRoute,
   onNavigate,
+  onQuickOpenFile,
   onLogout,
   isLoggingOut = false,
-  theme,
-  onToggleTheme,
+  themePreference,
+  onThemePreferenceChange,
   searchValue,
   onSearchChange,
   onSearchSubmit,
   onNewFolder,
   onUploadFiles,
+  onUploadFolder,
   children,
 }: AppShellProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [newMenuOpen, setNewMenuOpen] = useState(false);
-  const [userMenuOpen, setUserMenuOpen] = useState(false);
 
-  const newMenuRef = useRef<HTMLDivElement>(null);
   const newMenuBtnRef = useRef<HTMLButtonElement>(null);
-  const newMenuItemRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const userMenuRef = useRef<HTMLDivElement>(null);
-  const userMenuBtnRef = useRef<HTMLButtonElement>(null);
   const menuTriggerRef = useRef<HTMLButtonElement>(null);
   const drawerCloseBtnRef = useRef<HTMLButtonElement>(null);
   const drawerPanelRef = useRef<HTMLElement>(null);
 
   const visibleNavItems = NAV_ITEMS.filter((item) => !item.adminOnly || user.role === "admin");
-  const hasNewActions = Boolean(onNewFolder || onUploadFiles);
+  const hasNewActions = Boolean(onNewFolder || onUploadFiles || onUploadFolder);
+
+  const starredQuery = useQuery({
+    queryKey: ["files", "starred"],
+    queryFn: () => api.listStarred(),
+    staleTime: 30_000,
+  });
+
+  const recentQuery = useQuery({
+    queryKey: ["files", "recent"],
+    queryFn: () => api.listRecent(),
+    staleTime: 30_000,
+  });
+
+  const starredAll = starredQuery.data?.entries ?? [];
+  const starredItems = starredAll.slice(0, SIDEBAR_STARRED_LIMIT);
+  const recentAll = recentQuery.data?.entries ?? [];
+  const recentItems = recentAll.slice(0, SIDEBAR_RECENT_LIMIT);
+
+  const handleQuickItemClick = (entry: FileEntry) => {
+    setDrawerOpen(false);
+    if (entry.kind === "dir") {
+      onNavigate(`/?path=${encodeURIComponent(entry.rel_path)}`);
+      return;
+    }
+    if (onQuickOpenFile) {
+      onQuickOpenFile(entry);
+      return;
+    }
+    const slash = entry.rel_path.lastIndexOf("/");
+    const parent = slash === -1 ? "" : entry.rel_path.slice(0, slash);
+    onNavigate(parent ? `/?path=${encodeURIComponent(parent)}` : "/");
+  };
 
   useEffect(() => {
     if (!drawerOpen) return;
@@ -157,56 +198,6 @@ export function AppShell({
     };
   }, [drawerOpen]);
 
-  useEffect(() => {
-    if (!newMenuOpen) return;
-    const onPointerDown = (event: globalThis.PointerEvent) => {
-      if (!newMenuRef.current?.contains(event.target as Node)) {
-        setNewMenuOpen(false);
-      }
-    };
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setNewMenuOpen(false);
-        newMenuBtnRef.current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [newMenuOpen]);
-
-  useEffect(() => {
-    if (!userMenuOpen) return;
-    const onPointerDown = (event: globalThis.PointerEvent) => {
-      if (!userMenuRef.current?.contains(event.target as Node)) {
-        setUserMenuOpen(false);
-      }
-    };
-    const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === "Escape") {
-        setUserMenuOpen(false);
-        userMenuBtnRef.current?.focus();
-      }
-    };
-    document.addEventListener("pointerdown", onPointerDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [userMenuOpen]);
-
-  useEffect(() => {
-    if (newMenuOpen) {
-      window.requestAnimationFrame(() => {
-        newMenuItemRefs.current[0]?.focus();
-      });
-    }
-  }, [newMenuOpen]);
-
   const handleLinkClick = (event: MouseEvent<HTMLAnchorElement>, href: string) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) {
       return;
@@ -221,24 +212,55 @@ export function AppShell({
     onSearchSubmit(searchValue.trim());
   };
 
-  const handleNewMenuKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const items = newMenuItemRefs.current.filter((el): el is HTMLButtonElement => el !== null);
-    if (items.length === 0) return;
-    const currentIndex = items.indexOf(document.activeElement as HTMLButtonElement);
-    if (event.key === "ArrowDown") {
-      event.preventDefault();
-      items[(currentIndex + 1) % items.length].focus();
-    } else if (event.key === "ArrowUp") {
-      event.preventDefault();
-      items[(currentIndex - 1 + items.length) % items.length].focus();
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      items[0].focus();
-    } else if (event.key === "End") {
-      event.preventDefault();
-      items[items.length - 1].focus();
-    }
-  };
+  const newMenuItems: ActionMenuItem[] = [
+    ...(onNewFolder
+      ? [
+          {
+            key: "new-folder",
+            label: "Folder baru",
+            Icon: FolderPlus,
+            onSelect: onNewFolder,
+          },
+        ]
+      : []),
+    ...(onUploadFiles
+      ? [
+          {
+            key: "upload-files",
+            label: "Unggah file",
+            Icon: Upload,
+            onSelect: onUploadFiles,
+          },
+        ]
+      : []),
+    ...(onUploadFolder
+      ? [
+          {
+            key: "upload-folder",
+            label: "Unggah folder",
+            Icon: FolderUp,
+            onSelect: onUploadFolder,
+          },
+        ]
+      : []),
+  ];
+
+  const userMenuItems: UserMenuItem[] = [
+    {
+      label: "Kelola Profil",
+      icon: <UserCog className="h-4 w-4" aria-hidden="true" />,
+      onSelect: () => onNavigate("/profile"),
+    },
+    ...(user.role === "admin"
+      ? [
+          {
+            label: "Panel Admin",
+            icon: <Shield className="h-4 w-4" aria-hidden="true" />,
+            onSelect: () => onNavigate("/admin"),
+          },
+        ]
+      : []),
+  ];
 
   const renderSidebarContent = (isMobile: boolean) => {
     const isUnlimited = effectiveQuotaBytes < 0;
@@ -273,66 +295,150 @@ export function AppShell({
           )}
         </div>
 
-        <nav aria-label="Navigasi utama" className="flex-1 overflow-y-auto px-3 py-4 space-y-1">
-          {visibleNavItems.map((item) => {
-            const Icon = item.icon;
-            const isActive = activeRoute === item.key;
-            return (
-              <a
-                key={item.key}
-                href={item.href}
-                aria-current={isActive ? "page" : undefined}
-                onClick={(e) => handleLinkClick(e, item.href)}
-                className={cn(
-                  "flex min-h-[44px] sm:min-h-[38px] items-center gap-3 rounded-lg px-3 text-sm font-medium transition-colors",
-                  isActive
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-soft-fg)]"
-                    : "text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)]",
-                )}
-              >
-                <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="truncate">{item.label}</span>
-              </a>
-            );
-          })}
-        </nav>
+        <div className="flex-1 overflow-y-auto px-3 py-4 space-y-5">
+          <nav aria-label="Navigasi utama" className="space-y-1">
+            {visibleNavItems.map((item) => {
+              const Icon = item.icon;
+              const isActive = activeRoute === item.key;
+              return (
+                <a
+                  key={item.key}
+                  href={item.href}
+                  aria-current={isActive ? "page" : undefined}
+                  onClick={(e) => handleLinkClick(e, item.href)}
+                  className={cn(
+                    "flex min-h-[44px] sm:min-h-[38px] items-center gap-3 rounded-lg px-3 text-sm font-medium transition-colors",
+                    isActive
+                      ? "bg-[var(--accent-soft)] text-[var(--accent-soft-fg)]"
+                      : "text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)]",
+                  )}
+                >
+                  <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="truncate">{item.label}</span>
+                </a>
+              );
+            })}
+          </nav>
 
-        <div className="shrink-0 border-t border-[var(--border)] p-4">
-          <div className="flex items-center justify-between gap-2 mb-2">
-            <span className="text-xs font-medium text-[var(--fg)]">Penyimpanan</span>
-            {isReadOnly && <Badge variant="warning">Hanya baca</Badge>}
-            {isUnlimited && <span className="text-xs text-[var(--fg-muted)]">Tanpa batas</span>}
-            {effectiveQuotaBytes > 0 && (
-              <span className="text-xs font-medium tabular-nums text-[var(--fg-muted)]">
-                {pct}%
-              </span>
-            )}
-          </div>
-
-          {effectiveQuotaBytes > 0 && (
-            <div
-              role="progressbar"
-              aria-label="Penggunaan penyimpanan"
-              aria-valuenow={pct}
-              aria-valuemin={0}
-              aria-valuemax={100}
-              className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-muted)] mb-2"
-            >
-              <div
-                className={cn(
-                  "h-full rounded-full transition-[width] duration-300",
-                  isNearFull ? "bg-[var(--danger)]" : "bg-[var(--accent)]",
+          {starredItems.length > 0 && (
+            <section aria-label="Pintasan Berbintang" className="space-y-1">
+              <div className="flex items-center justify-between px-3 pb-0.5">
+                <span className="text-xs font-medium text-[var(--fg-muted)]">Berbintang</span>
+                {starredAll.length > SIDEBAR_STARRED_LIMIT && (
+                  <a
+                    href="/starred"
+                    onClick={(e) => handleLinkClick(e, "/starred")}
+                    className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                  >
+                    Semua
+                  </a>
                 )}
-                style={{ width: `${Math.max(pct, user.used_bytes > 0 ? 2 : 0)}%` }}
-              />
-            </div>
+              </div>
+              <ul className="space-y-0.5">
+                {starredItems.map((entry) => {
+                  const { Icon, colorClass } = getEntryIcon(entry);
+                  return (
+                    <li key={entry.rel_path}>
+                      <button
+                        type="button"
+                        onClick={() => handleQuickItemClick(entry)}
+                        title={entry.rel_path}
+                        className="flex w-full min-h-[40px] sm:min-h-[32px] items-center gap-2.5 rounded-lg px-3 text-left text-xs font-medium text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)] transition-colors"
+                      >
+                        <Icon className={cn("h-3.5 w-3.5 shrink-0", colorClass)} aria-hidden="true" />
+                        <span className="truncate flex-1">{entry.name}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
           )}
 
-          <p className="text-xs tabular-nums text-[var(--fg-muted)]">
-            {effectiveQuotaBytes > 0
-              ? `${formatBytes(user.used_bytes)} dari ${formatBytes(effectiveQuotaBytes)} terpakai`
-              : `${formatBytes(user.used_bytes)} terpakai`}
-          </p>
+          {recentItems.length > 0 && (
+            <section aria-label="Pintasan Terbaru" className="space-y-1">
+              <div className="flex items-center justify-between px-3 pb-0.5">
+                <span className="text-xs font-medium text-[var(--fg-muted)]">Terbaru</span>
+                {recentAll.length > SIDEBAR_RECENT_LIMIT && (
+                  <a
+                    href="/recent"
+                    onClick={(e) => handleLinkClick(e, "/recent")}
+                    className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+                  >
+                    Semua
+                  </a>
+                )}
+              </div>
+              <ul className="space-y-0.5">
+                {recentItems.map((entry) => {
+                  const { Icon, colorClass } = getEntryIcon(entry);
+                  return (
+                    <li key={entry.rel_path}>
+                      <button
+                        type="button"
+                        onClick={() => handleQuickItemClick(entry)}
+                        title={entry.rel_path}
+                        className="flex w-full min-h-[40px] sm:min-h-[32px] items-center gap-2.5 rounded-lg px-3 text-left text-xs font-medium text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)] transition-colors"
+                      >
+                        <Icon className={cn("h-3.5 w-3.5 shrink-0", colorClass)} aria-hidden="true" />
+                        <span className="truncate flex-1">{entry.name}</span>
+                      </button>
+                    </li>
+                  );
+                })}
+              </ul>
+            </section>
+          )}
+        </div>
+
+        <div className="shrink-0 px-3 pb-4 pt-2">
+          <a
+            href="/storage"
+            aria-current={activeRoute === "storage" ? "page" : undefined}
+            onClick={(e) => handleLinkClick(e, "/storage")}
+            className={cn(
+              "block rounded-xl px-3 py-2.5 transition-colors",
+              activeRoute === "storage"
+                ? "bg-[var(--accent-soft)]"
+                : "hover:bg-[var(--surface-elevated)]",
+            )}
+          >
+            <div className="flex items-center justify-between gap-2 mb-2">
+              <span className="text-xs font-medium text-[var(--fg)]">Penyimpanan</span>
+              {isReadOnly && <Badge variant="warning">Hanya baca</Badge>}
+              {isUnlimited && <span className="text-xs text-[var(--fg-muted)]">Tanpa batas</span>}
+              {effectiveQuotaBytes > 0 && (
+                <span className="text-xs font-medium tabular-nums text-[var(--fg-muted)]">
+                  {pct}%
+                </span>
+              )}
+            </div>
+
+            {effectiveQuotaBytes > 0 && (
+              <div
+                role="progressbar"
+                aria-label="Penggunaan penyimpanan"
+                aria-valuenow={pct}
+                aria-valuemin={0}
+                aria-valuemax={100}
+                className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--surface-muted)] mb-2"
+              >
+                <div
+                  className={cn(
+                    "h-full rounded-full transition-[width] duration-300",
+                    isNearFull ? "bg-[var(--danger)]" : "bg-[var(--accent)]",
+                  )}
+                  style={{ width: `${Math.max(pct, user.used_bytes > 0 ? 2 : 0)}%` }}
+                />
+              </div>
+            )}
+
+            <p className="text-xs tabular-nums text-[var(--fg-muted)]">
+              {effectiveQuotaBytes > 0
+                ? `${formatBytes(user.used_bytes)} dari ${formatBytes(effectiveQuotaBytes)} terpakai`
+                : `${formatBytes(user.used_bytes)} terpakai`}
+            </p>
+          </a>
         </div>
       </div>
     );
@@ -429,7 +535,7 @@ export function AppShell({
 
           <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-2">
             {hasNewActions && (
-              <div ref={newMenuRef} className="relative">
+              <>
                 <Button
                   ref={newMenuBtnRef}
                   variant="primary"
@@ -443,116 +549,36 @@ export function AppShell({
                   <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
                   <span className="hidden sm:inline">Baru</span>
                 </Button>
-                {newMenuOpen && (
-                  <div
-                    role="menu"
-                    aria-label="Menu tambah baru"
-                    onKeyDown={handleNewMenuKeyDown}
-                    className="absolute right-0 mt-1.5 w-48 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-1 shadow-[var(--shadow-popover)] z-40"
-                  >
-                    {onNewFolder && (
-                      <button
-                        ref={(el) => {
-                          newMenuItemRefs.current[0] = el;
-                        }}
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setNewMenuOpen(false);
-                          onNewFolder();
-                        }}
-                        className="flex w-full min-h-[44px] sm:min-h-[36px] items-center gap-2.5 rounded-md px-3 text-left text-sm text-[var(--fg)] hover:bg-[var(--surface-elevated)] focus:bg-[var(--surface-elevated)] focus:outline-none"
-                      >
-                        <FolderPlus className="h-4 w-4 text-[var(--fg-muted)]" aria-hidden="true" />
-                        <span>Folder baru</span>
-                      </button>
-                    )}
-                    {onUploadFiles && (
-                      <button
-                        ref={(el) => {
-                          newMenuItemRefs.current[onNewFolder ? 1 : 0] = el;
-                        }}
-                        type="button"
-                        role="menuitem"
-                        onClick={() => {
-                          setNewMenuOpen(false);
-                          onUploadFiles();
-                        }}
-                        className="flex w-full min-h-[44px] sm:min-h-[36px] items-center gap-2.5 rounded-md px-3 text-left text-sm text-[var(--fg)] hover:bg-[var(--surface-elevated)] focus:bg-[var(--surface-elevated)] focus:outline-none"
-                      >
-                        <FolderUp className="h-4 w-4 text-[var(--fg-muted)]" aria-hidden="true" />
-                        <span>Unggah file</span>
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
+                <ActionMenu
+                  open={newMenuOpen}
+                  anchorEl={newMenuBtnRef.current}
+                  ariaLabel="Menu tambah baru"
+                  items={newMenuItems}
+                  className="w-48"
+                  onClose={(restore) => {
+                    setNewMenuOpen(false);
+                    if (restore) window.requestAnimationFrame(() => newMenuBtnRef.current?.focus());
+                  }}
+                />
+              </>
             )}
 
-            <Button
-              variant="ghost"
-              size="icon"
-              aria-label={theme === "dark" ? "Ganti ke mode terang" : "Ganti ke mode gelap"}
-              title={theme === "dark" ? "Mode terang" : "Mode gelap"}
-              onClick={onToggleTheme}
-            >
-              {theme === "dark" ? (
-                <Sun className="h-4 w-4" aria-hidden="true" />
-              ) : (
-                <Moon className="h-4 w-4" aria-hidden="true" />
-              )}
-            </Button>
-
-            <div ref={userMenuRef} className="relative">
-              <button
-                ref={userMenuBtnRef}
-                type="button"
-                aria-haspopup="menu"
-                aria-expanded={userMenuOpen}
-                aria-label={`Menu akun ${user.display_name || user.username}`}
-                onClick={() => setUserMenuOpen((open) => !open)}
-                className="inline-flex min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-elevated)] text-xs font-semibold text-[var(--fg)] transition-colors hover:bg-[var(--surface-muted)]"
-              >
-                {getInitials(user.display_name, user.username)}
-              </button>
-
-              {userMenuOpen && (
-                <div
-                  role="menu"
-                  aria-label="Menu akun"
-                  className="absolute right-0 mt-1.5 w-60 rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-popover)] z-40"
-                >
-                  <div className="px-3.5 py-3 border-b border-[var(--border)]">
-                    <div className="flex items-center justify-between gap-2">
-                      <p className="truncate text-sm font-semibold text-[var(--fg)]">
-                        {user.display_name || user.username}
-                      </p>
-                      <Badge variant={user.role === "admin" ? "accent" : "neutral"}>
-                        {user.role === "admin" ? "Admin" : "Pengguna"}
-                      </Badge>
-                    </div>
-                    <p className="mt-0.5 truncate font-mono text-xs text-[var(--fg-muted)]">
-                      @{user.username}
-                    </p>
-                  </div>
-                  <div className="p-1">
-                    <button
-                      type="button"
-                      role="menuitem"
-                      disabled={isLoggingOut}
-                      onClick={() => {
-                        setUserMenuOpen(false);
-                        onLogout();
-                      }}
-                      className="flex w-full min-h-[44px] sm:min-h-[36px] items-center gap-2.5 rounded-md px-3 text-left text-sm text-[var(--danger-soft-fg)] hover:bg-[var(--danger-soft)] disabled:opacity-50"
-                    >
-                      <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
-                      <span>{isLoggingOut ? "Keluar..." : "Keluar"}</span>
-                    </button>
-                  </div>
-                </div>
-              )}
-            </div>
+            <UserMenu
+              user={{
+                name: user.display_name || user.username,
+                username: user.username,
+                email: user.email,
+                roleLabel: user.role === "admin" ? "Admin" : "Pengguna",
+                roleVariant: user.role === "admin" ? "accent" : "neutral",
+              }}
+              theme={themePreference}
+              onThemeChange={onThemePreferenceChange}
+              showTheme
+              showName
+              items={userMenuItems}
+              onSignOut={onLogout}
+              isSigningOut={isLoggingOut}
+            />
           </div>
         </header>
 
