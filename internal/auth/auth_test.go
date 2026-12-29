@@ -152,6 +152,16 @@ func TestUserCRUDAndAuthRejectsDisabled(t *testing.T) {
 		t.Fatalf("unexpected updated user: %+v", updated)
 	}
 
+	unlimited := int64(-1)
+	unlimitedPtr := &unlimited
+	withUnlimited, err := store.UpdateUser(ctx, created.ID, UserPatch{QuotaBytes: &unlimitedPtr})
+	if err != nil {
+		t.Fatalf("UpdateUser unlimited quota: %v", err)
+	}
+	if withUnlimited.QuotaBytes == nil || *withUnlimited.QuotaBytes != -1 {
+		t.Fatalf("expected quota -1, got %+v", withUnlimited.QuotaBytes)
+	}
+
 	if _, err := store.Authenticate(ctx, "alice", "pass-456"); err == nil {
 		t.Fatal("expected disabled user authentication to fail")
 	}

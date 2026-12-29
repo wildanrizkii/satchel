@@ -122,8 +122,8 @@ func (s *UserStore) CreateUser(ctx context.Context, username, displayName, role,
 	if role != "admin" && role != "user" {
 		return User{}, fmt.Errorf("%w: role must be admin or user", ErrInvalidInput)
 	}
-	if quotaBytes != nil && *quotaBytes < 0 {
-		return User{}, fmt.Errorf("%w: quota must be >= 0", ErrInvalidInput)
+	if quotaBytes != nil && *quotaBytes < -1 {
+		return User{}, fmt.Errorf("%w: quota must be >= -1", ErrInvalidInput)
 	}
 	displayName = strings.TrimSpace(displayName)
 	if displayName == "" {
@@ -208,8 +208,8 @@ func (s *UserStore) UpdateUser(ctx context.Context, id string, patch UserPatch) 
 		if *patch.QuotaBytes == nil {
 			sets = append(sets, "quota_bytes = NULL")
 		} else {
-			if **patch.QuotaBytes < 0 {
-				return User{}, fmt.Errorf("%w: quota must be >= 0", ErrInvalidInput)
+			if **patch.QuotaBytes < -1 {
+				return User{}, fmt.Errorf("%w: quota must be >= -1", ErrInvalidInput)
 			}
 			sets = append(sets, "quota_bytes = ?")
 			args = append(args, **patch.QuotaBytes)
