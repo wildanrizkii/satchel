@@ -128,6 +128,10 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 			}
 			gotCols = append(gotCols, name)
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			t.Fatalf("iterate table_info(%s): %v", table, err)
+		}
 		rows.Close()
 		if !reflect.DeepEqual(gotCols, wantCols) {
 			t.Errorf("table %s columns = %v, want %v", table, gotCols, wantCols)
@@ -157,6 +161,10 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 			t.Fatalf("scan index name: %v", err)
 		}
 		gotIndexes[name] = true
+	}
+	if err := idxRows.Err(); err != nil {
+		idxRows.Close()
+		t.Fatalf("iterate indexes: %v", err)
 	}
 	idxRows.Close()
 	for _, want := range wantIndexes {
@@ -241,5 +249,70 @@ func TestDBOpenIdempotent(t *testing.T) {
 	}
 	if retention != "14" {
 		t.Errorf("trash_retention_days = %q, want 14 (should not be overwritten)", retention)
+	}
+}
+
+func TestDBConstraintsAndSpecialPath(t *testing.T) {
+	dsn, err := sqliteDSN(filepath.Join(t.TempDir(), "my dir#1%2?q", "satchel.db"))
+	if err != nil {
+		t.Fatalf("sqliteDSN() failed: %v", err)
+	}
+	for _, want := range []string{"file:///", "my%20dir%231%252%3Fq", "_pragma=foreign_keys%281%29", "_pragma=busy_timeout%285000%29", "_pragma=journal_mode%28WAL%29"} {
+		if !strings.Contains(dsn, want) {
+			t.Errorf("sqliteDSN() = %q, missing %q", dsn, want)
+		}
+	}
+
+	dir := filepath.Join(t.TempDir(), "satchel data #1 %20")
+	database, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open() with special path failed: %v", err)
+	}
+	defer database.Close()
+
+	if _, err := database.Exec(
+		`INSERT INTO users (id, username, display_name, role, password_kdf, password_salt, password_hash, created_at, updated_at)
+		 VALUES ('u1', 'alice', 'Alice', 'user', 'pbkdf2', 'aa', 'bb', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+	); err != nil {
+		t.Fatalf("insert user failed: %v", err)
+	}
+
+	if _, err := database.Exec(
+		`INSERT INTO users (id, username, display_name, role, password_kdf, password_salt, password_hash, created_at, updated_at)
+		 VALUES ('u2', 'Alice', 'Alice 2', 'user', 'pbkdf2', 'aa', 'bb', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+	); err == nil {
+		t.Fatal("expected COLLATE NOCASE unique error for duplicate username 'Alice'")
+	}
+
+	if _, err := database.Exec(
+		`INSERT INTO sessions (token_hash, user_id, ip, user_agent, created_at, expires_at, last_seen_at)
+		 VALUES ('th1', 'u1', '127.0.0.1', 'test', '2026-01-01T00:00:00Z', '2026-01-02T00:00:00Z', '2026-01-01T00:00:00Z')`,
+	); err != nil {
+		t.Fatalf("insert session failed: %v", err)
+	}
+	if _, err := database.Exec(
+		`INSERT INTO shares (id, token, owner_id, target_rel_path, target_kind, mode, permission, created_at)
+		 VALUES ('s1', 'tok1', 'u1', 'docs', 'dir', 'users', 'viewer', '2026-01-01T00:00:00Z')`,
+	); err != nil {
+		t.Fatalf("insert share failed: %v", err)
+	}
+	if _, err := database.Exec(
+		`INSERT INTO share_users (share_id, user_id) VALUES ('s1', 'u1')`,
+	); err != nil {
+		t.Fatalf("insert share_users failed: %v", err)
+	}
+
+	if _, err := database.Exec(`DELETE FROM users WHERE id = 'u1'`); err != nil {
+		t.Fatalf("delete user failed: %v", err)
+	}
+
+	for _, table := range []string{"sessions", "shares", "share_users"} {
+		var count int
+		if err := database.QueryRow("SELECT COUNT(*) FROM " + table).Scan(&count); err != nil {
+			t.Fatalf("count %s failed: %v", table, err)
+		}
+		if count != 0 {
+			t.Errorf("expected ON DELETE CASCADE to clear %s, got %d rows", table, count)
+		}
 	}
 }

@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -140,25 +142,27 @@ func Open(dataDir string) (*DB, error) {
 	}
 
 	dbPath := filepath.Join(dataDir, "satchel.db")
-	sqlDB, err := sql.Open("sqlite", dbPath)
+	dsn, err := sqliteDSN(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
 	}
 
-	// Pin to a single connection so PRAGMAs stay active and SQLite writes serialize cleanly.
+	// Pin to a single connection so SQLite writes serialize cleanly.
 	sqlDB.SetMaxOpenConns(1)
 	sqlDB.SetMaxIdleConns(1)
 
-	pragmas := []string{
-		"PRAGMA journal_mode = WAL",
-		"PRAGMA busy_timeout = 5000",
-		"PRAGMA foreign_keys = ON",
+	var journalMode string
+	if err := sqlDB.QueryRow("PRAGMA journal_mode").Scan(&journalMode); err != nil {
+		sqlDB.Close()
+		return nil, fmt.Errorf("check journal_mode: %w", err)
 	}
-	for _, p := range pragmas {
-		if _, err := sqlDB.Exec(p); err != nil {
-			sqlDB.Close()
-			return nil, fmt.Errorf("apply %s: %w", p, err)
-		}
+	if !strings.EqualFold(journalMode, "wal") {
+		sqlDB.Close()
+		return nil, fmt.Errorf("expected journal_mode wal, got %q", journalMode)
 	}
 
 	if err := migrate(sqlDB); err != nil {
@@ -167,6 +171,27 @@ func Open(dataDir string) (*DB, error) {
 	}
 
 	return &DB{sql: sqlDB, dataDir: dataDir}, nil
+}
+
+func sqliteDSN(dbPath string) (string, error) {
+	abs, err := filepath.Abs(dbPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve database path: %w", err)
+	}
+	slashed := filepath.ToSlash(abs)
+	if !strings.HasPrefix(slashed, "/") {
+		slashed = "/" + slashed
+	}
+	q := url.Values{}
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	u := url.URL{
+		Scheme:   "file",
+		Path:     slashed,
+		RawQuery: q.Encode(),
+	}
+	return u.String(), nil
 }
 
 func migrate(sqlDB *sql.DB) error {
