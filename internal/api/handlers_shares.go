@@ -3,6 +3,10 @@ package api
 import (
 	"archive/zip"
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -14,12 +18,115 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"satchel/internal/auth"
+	"satchel/internal/config"
 	"satchel/internal/shares"
 	"satchel/internal/storage"
 )
+
+const (
+	downloadResumeTTL        = 15 * time.Minute
+	maxDownloadResumeEntries = 4096
+)
+
+type resumeTokenEntry struct {
+	shareID    string
+	targetPath string
+	expiresAt  time.Time
+}
+
+type downloadResumeStore struct {
+	mu      sync.Mutex
+	entries map[string]resumeTokenEntry
+}
+
+func newDownloadResumeStore() *downloadResumeStore {
+	return &downloadResumeStore{entries: make(map[string]resumeTokenEntry)}
+}
+
+func downloadResumeCookieName(token, targetPath string) string {
+	sum := sha256.Sum256([]byte(token + "\x00" + targetPath))
+	return "satchel_dl_" + hex.EncodeToString(sum[:])[:12]
+}
+
+func (d *downloadResumeStore) Issue(w http.ResponseWriter, r *http.Request, cfg config.Config, token, shareID, targetPath string) {
+	var raw [32]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		log.Printf("generate download resume token: %v", err)
+		return
+	}
+	val := base64.RawURLEncoding.EncodeToString(raw[:])
+	sum := sha256.Sum256([]byte(val))
+	key := hex.EncodeToString(sum[:])
+	now := time.Now().UTC()
+	exp := now.Add(downloadResumeTTL)
+
+	d.mu.Lock()
+	if len(d.entries) >= maxDownloadResumeEntries {
+		for k, entry := range d.entries {
+			if !now.Before(entry.expiresAt) {
+				delete(d.entries, k)
+			}
+		}
+		if len(d.entries) >= maxDownloadResumeEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, entry := range d.entries {
+				if first || entry.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = entry.expiresAt
+					first = false
+				}
+			}
+			if !first {
+				delete(d.entries, oldestKey)
+			}
+		}
+	}
+	d.entries[key] = resumeTokenEntry{
+		shareID:    shareID,
+		targetPath: targetPath,
+		expiresAt:  exp,
+	}
+	d.mu.Unlock()
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     downloadResumeCookieName(token, targetPath),
+		Value:    val,
+		Path:     "/api/s/" + token + "/download",
+		Expires:  exp,
+		MaxAge:   int(downloadResumeTTL.Seconds()),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   auth.ShouldSetSecureCookie(cfg.CookieSecure, r, cfg.TrustedProxies),
+	})
+}
+
+func (d *downloadResumeStore) Valid(r *http.Request, token, shareID, targetPath string) bool {
+	c, err := r.Cookie(downloadResumeCookieName(token, targetPath))
+	if err != nil || c.Value == "" {
+		return false
+	}
+	sum := sha256.Sum256([]byte(c.Value))
+	key := hex.EncodeToString(sum[:])
+	now := time.Now().UTC()
+
+	d.mu.Lock()
+	entry, ok := d.entries[key]
+	if ok && !now.Before(entry.expiresAt) {
+		delete(d.entries, key)
+		ok = false
+	}
+	d.mu.Unlock()
+	if !ok {
+		return false
+	}
+	return entry.shareID == shareID && entry.targetPath == targetPath
+}
 
 func (s *server) registerShareRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/shares/by-me", s.handleSharesByMe)
@@ -41,6 +148,7 @@ func (s *server) registerShareRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/s/{token}/uploads/{id}", s.handlePublicShareUploadGet)
 	mux.HandleFunc("PUT /api/s/{token}/uploads/{id}/chunks/{index}", s.handlePublicShareUploadPutChunk)
 	mux.HandleFunc("POST /api/s/{token}/uploads/{id}/complete", s.handlePublicShareUploadComplete)
+	mux.HandleFunc("DELETE /api/s/{token}/uploads/{id}", s.handlePublicShareUploadAbort)
 }
 
 type sharedWithMeItem struct {
@@ -252,6 +360,9 @@ func (s *server) handlePublicShareMeta(w http.ResponseWriter, r *http.Request) {
 	} else if sh.Mode == shares.ModeUsers && status == http.StatusForbidden {
 		writeError(w, http.StatusForbidden, "access denied")
 		return
+	} else if status == http.StatusNotFound {
+		writeError(w, http.StatusNotFound, "share target not found")
+		return
 	} else if status >= 500 {
 		log.Printf("resolve share meta: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
@@ -449,16 +560,21 @@ func (s *server) handlePublicShareDownload(w http.ResponseWriter, r *http.Reques
 	}
 	defer f.Close()
 
-	// Allow Range continuation only after an initial full download when max_downloads is set.
+	// Allow Range continuation on capped shares only with the resume cookie issued on a counted download.
 	if r.Method != http.MethodHead {
 		if isContinuationRange(r.Header.Get("Range")) {
-			if sh.MaxDownloads != nil && (*sh.MaxDownloads == 0 || sh.DownloadCount == 0) {
+			if sh.MaxDownloads != nil && (*sh.MaxDownloads == 0 || sh.DownloadCount == 0 || !s.dlResume.Valid(r, sh.Token, sh.ID, access.SubRelPath)) {
 				writeError(w, http.StatusGone, "download limit reached")
 				return
 			}
-		} else if err := s.shares.IncrementDownload(r.Context(), sh.ID); err != nil {
-			writeShareErr(w, err)
-			return
+		} else {
+			if err := s.shares.IncrementDownload(r.Context(), sh.ID); err != nil {
+				writeShareErr(w, err)
+				return
+			}
+			if sh.MaxDownloads != nil {
+				s.dlResume.Issue(w, r, s.cfg, sh.Token, sh.ID, access.SubRelPath)
+			}
 		}
 	}
 
@@ -482,6 +598,10 @@ func (s *server) serveShareZip(w http.ResponseWriter, r *http.Request, sh shares
 	extendDeadlines(w, false, true)
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": zipName}))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if err := s.streamShareZip(r.Context(), sh.OwnerID, sh.TargetRelPath, fullPaths, w); err != nil {
 		log.Printf("stream share zip error: %v", err)
 	}
@@ -618,7 +738,12 @@ func (s *server) handlePublicSharePreview(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "cannot preview a directory")
 		return
 	}
-	s.servePreview(w, r, access.Share.OwnerID, access.SubRelPath, targetBaseName(access.SubRelPath))
+	sh := access.Share
+	if sh.MaxDownloads != nil && (*sh.MaxDownloads == 0 || sh.DownloadCount >= *sh.MaxDownloads) {
+		writeError(w, http.StatusGone, "download limit reached")
+		return
+	}
+	s.servePreview(w, r, sh.OwnerID, access.SubRelPath, targetBaseName(access.SubRelPath), sh.MaxDownloads != nil)
 }
 
 func (s *server) handlePublicShareMkdir(w http.ResponseWriter, r *http.Request) {
@@ -775,15 +900,10 @@ func (s *server) handlePublicShareDelete(w http.ResponseWriter, r *http.Request)
 			writeError(w, http.StatusForbidden, "cannot delete share root")
 			return
 		}
-		item, sizeBytes, err := s.storage.MoveToTrash(r.Context(), access.Share.OwnerID, access.SubRelPath, userIDOrEmpty(user), retention)
+		item, _, err := s.storage.MoveToTrash(r.Context(), access.Share.OwnerID, access.SubRelPath, userIDOrEmpty(user), retention)
 		if err != nil {
 			writeStorageErr(w, err)
 			return
-		}
-		if sizeBytes > 0 {
-			if err := s.users.UpdateUsedBytesDelta(r.Context(), access.Share.OwnerID, -sizeBytes); err != nil {
-				log.Printf("decrement owner used_bytes after shared delete: %v", err)
-			}
 		}
 		s.logAudit(r.Context(), userIDOrEmpty(user), access.Share.ID, "share.delete", "ok", ip, item.OriginalRelPath, "trash "+item.ID)
 		deleted = append(deleted, stripSharePrefix(access.Share.TargetRelPath, access.SubRelPath))
@@ -862,7 +982,7 @@ func (s *server) handlePublicShareUploadGet(w http.ResponseWriter, r *http.Reque
 		writeStorageErr(w, err)
 		return
 	}
-	if sess.ShareID != access.Share.ID {
+	if !isShareUploadInScope(sess, access.Share) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -889,7 +1009,7 @@ func (s *server) handlePublicShareUploadPutChunk(w http.ResponseWriter, r *http.
 		writeStorageErr(w, err)
 		return
 	}
-	if sess.ShareID != access.Share.ID {
+	if !isShareUploadInScope(sess, access.Share) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -905,6 +1025,10 @@ func (s *server) handlePublicShareUploadPutChunk(w http.ResponseWriter, r *http.
 }
 
 func (s *server) handlePublicShareUploadComplete(w http.ResponseWriter, r *http.Request) {
+	if !s.uploadRL.Reserve(s.clientIP(r)) {
+		writeError(w, http.StatusTooManyRequests, "too many upload requests")
+		return
+	}
 	access, user, ok := s.resolveShare(w, r, "")
 	if !ok {
 		return
@@ -919,7 +1043,7 @@ func (s *server) handlePublicShareUploadComplete(w http.ResponseWriter, r *http.
 		writeStorageErr(w, err)
 		return
 	}
-	if sess.ShareID != access.Share.ID {
+	if !isShareUploadInScope(sess, access.Share) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -935,6 +1059,46 @@ func (s *server) handlePublicShareUploadComplete(w http.ResponseWriter, r *http.
 		"path": stripSharePrefix(access.Share.TargetRelPath, finalRel),
 		"size": size,
 	})
+}
+
+func (s *server) handlePublicShareUploadAbort(w http.ResponseWriter, r *http.Request) {
+	access, _, ok := s.resolveShare(w, r, "")
+	if !ok {
+		return
+	}
+	if access.EffectivePerm != shares.PermUploader && access.EffectivePerm != shares.PermEditor {
+		writeError(w, http.StatusForbidden, "access denied")
+		return
+	}
+	id := r.PathValue("id")
+	sess, err := s.storage.GetUploadSession(r.Context(), id)
+	if err != nil {
+		writeStorageErr(w, err)
+		return
+	}
+	if !isShareUploadInScope(sess, access.Share) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	if err := s.storage.AbortUpload(r.Context(), id); err != nil {
+		writeStorageErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func isShareUploadInScope(sess storage.UploadSession, sh shares.Share) bool {
+	if sess.ShareID != sh.ID || sess.OwnerID != sh.OwnerID {
+		return false
+	}
+	dest, err := storage.CleanRelPath(sess.DestRelPath)
+	if err != nil {
+		return false
+	}
+	if sh.TargetRelPath == "" {
+		return true
+	}
+	return dest == sh.TargetRelPath || strings.HasPrefix(dest, sh.TargetRelPath+"/")
 }
 
 func projectShareUpload(shareRootRel string, sess storage.UploadSession) shareUploadSession {

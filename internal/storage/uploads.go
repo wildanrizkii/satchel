@@ -21,9 +21,10 @@ import (
 )
 
 const (
-	DefaultChunkSize int64 = 8 * 1024 * 1024
-	MaxChunkSize     int64 = 64 * 1024 * 1024
-	uploadSessionTTL       = 24 * time.Hour
+	DefaultChunkSize     int64 = 8 * 1024 * 1024
+	MaxChunkSize         int64 = 64 * 1024 * 1024
+	uploadSessionTTL           = 24 * time.Hour
+	idleUploadSessionTTL       = 30 * time.Minute
 )
 
 var (
@@ -78,7 +79,15 @@ var (
 )
 
 func (m *Manager) lockOwnerRename(ownerID string) func() {
-	key := filepath.Clean(m.dataDir) + "\x00" + ownerID
+	return m.lockOwnerKey("rename", ownerID)
+}
+
+func (m *Manager) lockOwnerQuota(ownerID string) func() {
+	return m.lockOwnerKey("quota", ownerID)
+}
+
+func (m *Manager) lockOwnerKey(scope, ownerID string) func() {
+	key := scope + "\x00" + filepath.Clean(m.dataDir) + "\x00" + ownerID
 	ownerRenameLocksMu.Lock()
 	kl := ownerRenameLocks[key]
 	if kl == nil {
@@ -496,6 +505,9 @@ func (m *Manager) CompleteUpload(ctx context.Context, uploadID string) (string, 
 	if rec.ExpectedSHA256 != "" {
 		gotHex := hex.EncodeToString(hasher.Sum(nil))
 		if !strings.EqualFold(gotHex, rec.ExpectedSHA256) {
+			// Delete the session and temp chunks immediately so callers cannot replay /complete to re-hash large files.
+			_, _ = m.db.SQL().ExecContext(context.Background(), `DELETE FROM upload_sessions WHERE id = ?`, uploadID)
+			_ = m.removeUploadDirSafe(uploadID)
 			return "", 0, fmt.Errorf("%w: expected %s, got %s", ErrChecksumMismatch, strings.ToLower(rec.ExpectedSHA256), gotHex)
 		}
 	}
@@ -597,11 +609,12 @@ func (m *Manager) CleanupExpiredUploads(ctx context.Context) (int, error) {
 	}
 	now := time.Now().UTC()
 	nowStr := now.Format(time.RFC3339)
+	idleCutoff := now.Add(-idleUploadSessionTTL).Format(time.RFC3339)
 
 	rows, err := m.db.SQL().QueryContext(
 		ctx,
-		`SELECT id FROM upload_sessions WHERE expires_at <= ?`,
-		nowStr,
+		`SELECT id FROM upload_sessions WHERE expires_at <= ? OR (received_chunks = '[]' AND created_at <= ?)`,
+		nowStr, idleCutoff,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("query expired uploads: %w", err)

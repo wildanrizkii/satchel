@@ -618,3 +618,129 @@ func TestRestoreTrashRejectsSymlinkBlob(t *testing.T) {
 		t.Fatalf("RestoreTrash symlink = %v, want ErrInvalidPath", err)
 	}
 }
+
+func TestCalcUserUsageIncludesTrashAndPermanentDeleteUpdatesQuotaAndRevokesShares(t *testing.T) {
+	m, database, _, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	writeUserFile(t, m, ownerID, "live.txt", []byte("12345"))
+	writeUserFile(t, m, ownerID, "projects/a.txt", []byte("abcdef"))
+	writeUserFile(t, m, ownerID, "projects2/keep.txt", []byte("k"))
+	// Leave Projects/case.txt as a DB-only share target so case-insensitive filesystems do not merge it into projects/.
+	writeUserFile(t, m, ownerID, "p_100%/wild.txt", []byte("ww"))
+	writeUserFile(t, m, ownerID, "px1000/trap.txt", []byte("t"))
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	insertShare := func(id, target string) {
+		t.Helper()
+		if _, err := database.Exec(
+			`INSERT INTO shares (id, token, owner_id, target_rel_path, target_kind, mode, permission, created_at)
+			 VALUES (?, ?, ?, ?, 'file', 'token', 'viewer', ?)`,
+			id, "tok-"+id, ownerID, target, now,
+		); err != nil {
+			t.Fatalf("insert share %s: %v", id, err)
+		}
+	}
+	isRevoked := func(id string) bool {
+		t.Helper()
+		var revoked sqlNullString
+		if err := database.QueryRow(`SELECT revoked_at FROM shares WHERE id = ?`, id).Scan(&revoked); err != nil {
+			t.Fatalf("query share %s: %v", id, err)
+		}
+		return revoked.Valid && revoked.String != ""
+	}
+
+	insertShare("s-root", "projects")
+	insertShare("s-child", "projects/a.txt")
+	insertShare("s-sibling", "projects2/keep.txt")
+	insertShare("s-case", "Projects/case.txt")
+	insertShare("s-wild", "p_100%/wild.txt")
+	insertShare("s-trap", "px1000/trap.txt")
+
+	initialLive := int64(len("12345") + len("abcdef") + len("k") + len("ww") + len("t"))
+	if _, err := database.Exec(`UPDATE users SET used_bytes = ? WHERE id = ?`, initialLive, ownerID); err != nil {
+		t.Fatalf("set used_bytes: %v", err)
+	}
+
+	projItem, _, err := m.MoveToTrash(ctx, ownerID, "projects", ownerID, 30)
+	if err != nil {
+		t.Fatalf("MoveToTrash projects: %v", err)
+	}
+	wildItem, _, err := m.MoveToTrash(ctx, ownerID, "p_100%", ownerID, 30)
+	if err != nil {
+		t.Fatalf("MoveToTrash p_100%%: %v", err)
+	}
+
+	// CalcUserUsage must include trashed items.
+	usage, err := m.CalcUserUsage(ownerID)
+	if err != nil {
+		t.Fatalf("CalcUserUsage with trash: %v", err)
+	}
+	if usage != initialLive {
+		t.Fatalf("CalcUserUsage with trash = %d, want %d", usage, initialLive)
+	}
+
+	// DeleteTrashPermanent decrements used_bytes and revokes exact/child shares only.
+	if err := m.DeleteTrashPermanent(ctx, ownerID, projItem.ID); err != nil {
+		t.Fatalf("DeleteTrashPermanent projects: %v", err)
+	}
+	if got := getUserUsedBytes(t, m, ownerID); got != initialLive-int64(len("abcdef")) {
+		t.Fatalf("used_bytes after permanent delete = %d, want %d", got, initialLive-int64(len("abcdef")))
+	}
+	if !isRevoked("s-root") || !isRevoked("s-child") {
+		t.Fatalf("expected s-root and s-child revoked, got root=%v child=%v", isRevoked("s-root"), isRevoked("s-child"))
+	}
+	if isRevoked("s-sibling") || isRevoked("s-case") {
+		t.Fatalf("expected sibling/case shares untouched, got sibling=%v case=%v", isRevoked("s-sibling"), isRevoked("s-case"))
+	}
+
+	// PurgeExpiredTrash decrements used_bytes and escapes LIKE wildcards.
+	past := time.Now().UTC().Add(-time.Hour).Format(time.RFC3339)
+	if _, err := database.Exec(`UPDATE trash_items SET purge_after = ? WHERE id = ?`, past, wildItem.ID); err != nil {
+		t.Fatalf("backdate purge_after: %v", err)
+	}
+	if purged, err := m.PurgeExpiredTrash(ctx); err != nil || purged != 1 {
+		t.Fatalf("PurgeExpiredTrash = (%d, %v), want (1, nil)", purged, err)
+	}
+	if got := getUserUsedBytes(t, m, ownerID); got != initialLive-int64(len("abcdef")+len("ww")) {
+		t.Fatalf("used_bytes after purge = %d, want %d", got, initialLive-int64(len("abcdef")+len("ww")))
+	}
+	if !isRevoked("s-wild") || isRevoked("s-trap") {
+		t.Fatalf("expected s-wild revoked and s-trap active, got wild=%v trap=%v", isRevoked("s-wild"), isRevoked("s-trap"))
+	}
+
+	// EmptyTrash decrements used_bytes and revokes shares for emptied items.
+	insertShare("s-live", "live.txt")
+	if _, _, err := m.MoveToTrash(ctx, ownerID, "live.txt", ownerID, 30); err != nil {
+		t.Fatalf("MoveToTrash live.txt: %v", err)
+	}
+	beforeEmpty := getUserUsedBytes(t, m, ownerID)
+	if n, err := m.EmptyTrash(ctx, ownerID); err != nil || n != 1 {
+		t.Fatalf("EmptyTrash = (%d, %v), want (1, nil)", n, err)
+	}
+	if got := getUserUsedBytes(t, m, ownerID); got != beforeEmpty-int64(len("12345")) {
+		t.Fatalf("used_bytes after EmptyTrash = %d, want %d", got, beforeEmpty-int64(len("12345")))
+	}
+	if !isRevoked("s-live") {
+		t.Fatal("expected s-live revoked after EmptyTrash")
+	}
+}
+
+type sqlNullString struct {
+	String string
+	Valid  bool
+}
+
+func (n *sqlNullString) Scan(src any) error {
+	if src == nil {
+		n.String, n.Valid = "", false
+		return nil
+	}
+	switch v := src.(type) {
+	case string:
+		n.String, n.Valid = v, true
+	case []byte:
+		n.String, n.Valid = string(v), true
+	}
+	return nil
+}

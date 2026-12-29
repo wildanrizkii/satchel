@@ -201,56 +201,14 @@ func (s *server) handleFilesCopy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	effQuota := s.effectiveQuota(r.Context(), u)
-	if effQuota == 0 {
-		writeStorageErr(w, storage.ErrReadOnlyQuota)
-		return
-	}
-	if effQuota > 0 {
-		incoming, err := s.calcPathsSize(u.ID, paths)
-		if err != nil {
-			writeStorageErr(w, err)
-			return
-		}
-		var reserved int64
-		nowStr := time.Now().UTC().Format(time.RFC3339)
-		if err := s.db.SQL().QueryRowContext(
-			r.Context(),
-			`SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE owner_id = ? AND expires_at > ?`,
-			u.ID, nowStr,
-		).Scan(&reserved); err != nil {
-			log.Printf("sum reserved uploads: %v", err)
-			writeError(w, http.StatusInternalServerError, "internal server error")
-			return
-		}
-		if u.UsedBytes > effQuota || reserved > effQuota-u.UsedBytes || incoming > effQuota-u.UsedBytes-reserved {
-			writeStorageErr(w, storage.ErrQuotaExceeded)
-			return
-		}
-	}
-
-	type copyResult struct {
-		From string `json:"from"`
-		To   string `json:"to"`
-		Size int64  `json:"size"`
-	}
-	results := make([]copyResult, 0, len(paths))
-	var totalAdded int64
+	results, totalAdded, err := s.storage.CopyPathsWithQuota(r.Context(), u.ID, paths, body.DestDir, u.QuotaBytes)
 	ip := s.clientIP(r)
-	for _, raw := range paths {
-		dstRel, added, err := s.storage.Copy(r.Context(), u.ID, raw, body.DestDir)
-		if err != nil {
-			writeStorageErr(w, err)
-			return
-		}
-		if added > 0 {
-			if err := s.users.UpdateUsedBytesDelta(r.Context(), u.ID, added); err != nil {
-				log.Printf("update used_bytes after copy: %v", err)
-			}
-		}
-		totalAdded += added
-		s.logAudit(r.Context(), u.ID, "", "file.copy", "ok", ip, dstRel, "from "+raw)
-		results = append(results, copyResult{From: raw, To: dstRel, Size: added})
+	for _, res := range results {
+		s.logAudit(r.Context(), u.ID, "", "file.copy", "ok", ip, res.To, "from "+res.From)
+	}
+	if err != nil {
+		writeStorageErr(w, err)
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"copied":      results,
@@ -280,15 +238,10 @@ func (s *server) handleFilesDelete(w http.ResponseWriter, r *http.Request) {
 	deleted := make([]storage.TrashItem, 0, len(paths))
 	ip := s.clientIP(r)
 	for _, raw := range paths {
-		item, sizeBytes, err := s.storage.MoveToTrash(r.Context(), u.ID, raw, u.ID, retention)
+		item, _, err := s.storage.MoveToTrash(r.Context(), u.ID, raw, u.ID, retention)
 		if err != nil {
 			writeStorageErr(w, err)
 			return
-		}
-		if sizeBytes > 0 {
-			if err := s.users.UpdateUsedBytesDelta(r.Context(), u.ID, -sizeBytes); err != nil {
-				log.Printf("decrement used_bytes after delete: %v", err)
-			}
 		}
 		s.logAudit(r.Context(), u.ID, "", "file.delete", "ok", ip, item.OriginalRelPath, "trash "+item.ID)
 		deleted = append(deleted, item)
@@ -354,6 +307,10 @@ func (s *server) serveUserZip(w http.ResponseWriter, r *http.Request, ownerID st
 	extendDeadlines(w, false, true)
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": zipName}))
+	if r.Method == http.MethodHead {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	if err := s.storage.StreamZip(r.Context(), ownerID, cleanPaths, w); err != nil {
 		log.Printf("stream zip error: %v", err)
 	}
@@ -407,10 +364,10 @@ func (s *server) handleFilesPreview(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cannot preview a directory")
 		return
 	}
-	s.servePreview(w, r, u.ID, rel, path.Base(rel))
+	s.servePreview(w, r, u.ID, rel, path.Base(rel), false)
 }
 
-func (s *server) servePreview(w http.ResponseWriter, r *http.Request, ownerID, rel, displayName string) {
+func (s *server) servePreview(w http.ResponseWriter, r *http.Request, ownerID, rel, displayName string, blockAttachment bool) {
 	root, _, err := s.storage.OpenUserRoot(ownerID)
 	if err != nil {
 		writeStorageErr(w, err)
@@ -452,6 +409,10 @@ func (s *server) servePreview(w http.ResponseWriter, r *http.Request, ownerID, r
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.Header().Set("Content-Disposition", "inline")
 		} else {
+			if blockAttachment {
+				writeError(w, http.StatusForbidden, "use download endpoint for this file")
+				return
+			}
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": displayName}))
 		}
@@ -462,6 +423,10 @@ func (s *server) servePreview(w http.ResponseWriter, r *http.Request, ownerID, r
 	preview := storage.ClassifyPreview(displayName, head[:n])
 	switch {
 	case preview.ForceAttachment:
+		if blockAttachment {
+			writeError(w, http.StatusForbidden, "use download endpoint for this file")
+			return
+		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": displayName}))
 	case preview.IsValidPDF:
@@ -569,6 +534,10 @@ func (s *server) handleUploadsComplete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if !s.uploadRL.Reserve(s.clientIP(r)) {
+		writeError(w, http.StatusTooManyRequests, "too many upload requests")
+		return
+	}
 	id := r.PathValue("id")
 	sess, err := s.storage.GetUploadSession(r.Context(), id)
 	if err != nil {
@@ -641,11 +610,6 @@ func (s *server) handleTrashRestore(w http.ResponseWriter, r *http.Request) {
 		writeStorageErr(w, err)
 		return
 	}
-	if sizeBytes > 0 {
-		if err := s.users.UpdateUsedBytesDelta(r.Context(), u.ID, sizeBytes); err != nil {
-			log.Printf("increment used_bytes after restore: %v", err)
-		}
-	}
 	s.logAudit(r.Context(), u.ID, "", "trash.restore", "ok", s.clientIP(r), restoredRel, body.ID)
 	writeJSON(w, http.StatusOK, map[string]any{"path": restoredRel, "size": sizeBytes})
 }
@@ -676,39 +640,6 @@ func (s *server) handleTrashEmpty(w http.ResponseWriter, r *http.Request) {
 	}
 	s.logAudit(r.Context(), u.ID, "", "trash.empty", "ok", s.clientIP(r), "", fmt.Sprintf("%d items", removed))
 	writeJSON(w, http.StatusOK, map[string]int{"removed": removed})
-}
-
-func (s *server) calcPathsSize(ownerID string, rawPaths []string) (int64, error) {
-	root, _, err := s.storage.OpenUserRoot(ownerID)
-	if err != nil {
-		return 0, err
-	}
-	defer root.Close()
-
-	var total int64
-	for _, raw := range rawPaths {
-		rel, err := storage.CleanRelPath(raw)
-		if err != nil {
-			return 0, err
-		}
-		if rel == "" {
-			return 0, fmt.Errorf("%w: cannot copy root directory", storage.ErrInvalidPath)
-		}
-		info, err := lstatNoSymlinkRoot(root, rel)
-		if err != nil {
-			return 0, err
-		}
-		if info.IsDir() {
-			n, err := treeSizeRoot(root, rel)
-			if err != nil {
-				return 0, err
-			}
-			total += n
-		} else if info.Mode().IsRegular() {
-			total += info.Size()
-		}
-	}
-	return total, nil
 }
 
 func lstatNoSymlinkRoot(root *os.Root, rel string) (fs.FileInfo, error) {
@@ -783,48 +714,6 @@ func openRegularNoSymlink(root *os.Root, rel string) (*os.File, fs.FileInfo, err
 		return nil, nil, fmt.Errorf("%w: file changed while opening", storage.ErrInvalidPath)
 	}
 	return f, finfo, nil
-}
-
-func treeSizeRoot(root *os.Root, startRel string) (int64, error) {
-	var total int64
-	stack := []string{startRel}
-	for len(stack) > 0 {
-		cur := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
-		target := "."
-		if cur != "" {
-			target = filepath.FromSlash(cur)
-		}
-		d, err := root.Open(target)
-		if err != nil {
-			return 0, err
-		}
-		entries, readErr := d.ReadDir(-1)
-		_ = d.Close()
-		if readErr != nil {
-			return 0, readErr
-		}
-		for _, entry := range entries {
-			mode := entry.Type()
-			if mode&os.ModeSymlink != 0 {
-				continue
-			}
-			child := entry.Name()
-			if cur != "" {
-				child = cur + "/" + entry.Name()
-			}
-			if mode.IsDir() {
-				stack = append(stack, child)
-			} else if mode.IsRegular() {
-				info, err := entry.Info()
-				if err != nil {
-					return 0, err
-				}
-				total += info.Size()
-			}
-		}
-	}
-	return total, nil
 }
 
 func collectPaths(list []string, single string) []string {

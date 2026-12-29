@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -208,6 +209,9 @@ func (m *Manager) Rename(ctx context.Context, ownerID, relPath, newName string) 
 	}
 	defer root.Close()
 
+	unlock := m.lockOwnerRename(ownerID)
+	defer unlock()
+
 	srcInfo, err := lstatNoSymlink(root, rel)
 	if err != nil {
 		return "", err
@@ -251,6 +255,9 @@ func (m *Manager) Move(ctx context.Context, ownerID, srcRel, destDirRel string) 
 		return "", err
 	}
 	defer root.Close()
+
+	unlock := m.lockOwnerRename(ownerID)
+	defer unlock()
 
 	srcInfo, err := lstatNoSymlink(root, src)
 	if err != nil {
@@ -344,6 +351,139 @@ func (m *Manager) Copy(ctx context.Context, ownerID, srcRel, destDirRel string) 
 		return "", 0, err
 	}
 	return dstRel, bytesAdded, nil
+}
+
+type CopyResult struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+	Size int64  `json:"size"`
+}
+
+func (m *Manager) CopyPathsWithQuota(ctx context.Context, ownerID string, rawPaths []string, destDirRel string, quotaLimit *int64) ([]CopyResult, int64, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(rawPaths) == 0 {
+		return nil, 0, fmt.Errorf("%w: paths is required", ErrInvalidPath)
+	}
+
+	// Serialize per-owner copies and reserve bytes up front so concurrent copies and uploads cannot exceed quota.
+	unlock := m.lockOwnerQuota(ownerID)
+	defer unlock()
+
+	incoming, err := m.calcPathsSize(ownerID, rawPaths)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	nowStr := time.Now().UTC().Format(time.RFC3339)
+	if err := m.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var usedBytes int64
+		if err := conn.QueryRowContext(
+			ctx,
+			`SELECT used_bytes FROM users WHERE id = ?`,
+			ownerID,
+		).Scan(&usedBytes); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			}
+			return fmt.Errorf("lookup user quota usage: %w", err)
+		}
+		effQuota, err := resolveEffectiveQuota(ctx, conn, quotaLimit)
+		if err != nil {
+			return err
+		}
+		if effQuota == 0 {
+			return ErrReadOnlyQuota
+		}
+		if effQuota > 0 {
+			var reserved int64
+			if err := conn.QueryRowContext(
+				ctx,
+				`SELECT COALESCE(SUM(total_size), 0) FROM upload_sessions WHERE owner_id = ? AND expires_at > ?`,
+				ownerID, nowStr,
+			).Scan(&reserved); err != nil {
+				return fmt.Errorf("sum active user uploads: %w", err)
+			}
+			if exceedsCap(effQuota, usedBytes, reserved, incoming) {
+				return ErrQuotaExceeded
+			}
+		}
+		if incoming > 0 {
+			if _, err := conn.ExecContext(
+				ctx,
+				`UPDATE users SET used_bytes = MAX(0, used_bytes + ?), updated_at = ? WHERE id = ?`,
+				incoming, nowStr, ownerID,
+			); err != nil {
+				return fmt.Errorf("reserve copy quota: %w", err)
+			}
+		}
+		return nil
+	}); err != nil {
+		return nil, 0, err
+	}
+
+	results := make([]CopyResult, 0, len(rawPaths))
+	var totalAdded int64
+	var copyErr error
+	for _, raw := range rawPaths {
+		dstRel, added, err := m.Copy(ctx, ownerID, raw, destDirRel)
+		if err != nil {
+			copyErr = err
+			break
+		}
+		totalAdded += added
+		results = append(results, CopyResult{From: raw, To: dstRel, Size: added})
+	}
+
+	if diff := totalAdded - incoming; diff != 0 {
+		adjNow := time.Now().UTC().Format(time.RFC3339)
+		_ = m.withImmediateTx(context.Background(), func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(
+				context.Background(),
+				`UPDATE users SET used_bytes = MAX(0, used_bytes + ?), updated_at = ? WHERE id = ?`,
+				diff, adjNow, ownerID,
+			)
+			return err
+		})
+	}
+	if copyErr != nil {
+		return results, totalAdded, copyErr
+	}
+	return results, totalAdded, nil
+}
+
+func (m *Manager) calcPathsSize(ownerID string, rawPaths []string) (int64, error) {
+	root, _, err := m.OpenUserRoot(ownerID)
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+
+	var total int64
+	for _, raw := range rawPaths {
+		rel, err := CleanRelPath(raw)
+		if err != nil {
+			return 0, err
+		}
+		if rel == "" {
+			return 0, fmt.Errorf("%w: cannot copy root directory", ErrInvalidPath)
+		}
+		info, err := lstatNoSymlink(root, rel)
+		if err != nil {
+			return 0, err
+		}
+		if info.IsDir() {
+			n, err := calcTreeSize(root, rel)
+			if err != nil {
+				return 0, err
+			}
+			total += n
+		} else if info.Mode().IsRegular() {
+			total += info.Size()
+		}
+	}
+	return total, nil
 }
 
 func isSameOrDescendant(root *os.Root, srcRel string, srcInfo fs.FileInfo, destDirRel string) (bool, error) {
@@ -542,7 +682,18 @@ func (m *Manager) CalcUserUsage(ownerID string) (int64, error) {
 		return 0, err
 	}
 	defer root.Close()
-	return calcTreeSize(root, "")
+	live, err := calcTreeSize(root, "")
+	if err != nil {
+		return 0, err
+	}
+	var trashed int64
+	if err := m.db.SQL().QueryRow(
+		`SELECT COALESCE(SUM(size_bytes), 0) FROM trash_items WHERE owner_id = ?`,
+		ownerID,
+	).Scan(&trashed); err != nil {
+		return 0, fmt.Errorf("sum trash usage: %w", err)
+	}
+	return live + trashed, nil
 }
 
 func calcTreeSize(root *os.Root, startRel string) (int64, error) {

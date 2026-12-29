@@ -411,15 +411,79 @@ func TestRangePreviewDoesNotConsumeMaxDownloads(t *testing.T) {
 		t.Fatalf("first download body mismatch")
 	}
 
-	// Continuation Range request (N > 0) after initial full download is allowed.
-	contRec := env.doJSON(http.MethodGet, base+"/download", nil, nil, map[string]string{
+	// Continuation Range request (N > 0) after initial full download without resume cookie is rejected.
+	noCookieCont := env.doJSON(http.MethodGet, base+"/download", nil, nil, map[string]string{
+		"Range": "bytes=5-10",
+	})
+	if noCookieCont.Code != http.StatusGone {
+		t.Fatalf("download continuation without resume cookie = %d, want 410 (%s)", noCookieCont.Code, noCookieCont.Body.String())
+	}
+
+	// Continuation Range request (N > 0) with the resume cookie from dl1 is allowed.
+	resumeCookies := dl1.Result().Cookies()
+	contRec := env.doJSON(http.MethodGet, base+"/download", nil, resumeCookies, map[string]string{
 		"Range": "bytes=5-10",
 	})
 	if contRec.Code != http.StatusPartialContent {
-		t.Fatalf("download continuation after full download = %d, want 206 (%s)", contRec.Code, contRec.Body.String())
+		t.Fatalf("download continuation with resume cookie = %d, want 206 (%s)", contRec.Code, contRec.Body.String())
 	}
 	if contRec.Body.String() != "56789a" {
 		t.Fatalf("download continuation body = %q, want 56789a", contRec.Body.String())
+	}
+
+	// Preview must return 410 once max_downloads is exhausted (both 0 and >= max).
+	previewAfterExhaust := env.doJSON(http.MethodGet, base+"/preview", nil, nil, map[string]string{
+		"Range": "bytes=0-10",
+	})
+	if previewAfterExhaust.Code != http.StatusGone {
+		t.Fatalf("preview after max_downloads exhausted = %d, want 410 (%s)", previewAfterExhaust.Code, previewAfterExhaust.Body.String())
+	}
+	zeroPreview := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+zeroShare.Token+"/preview", nil, nil, nil)
+	if zeroPreview.Code != http.StatusGone {
+		t.Fatalf("preview on max_downloads=0 = %d, want 410 (%s)", zeroPreview.Code, zeroPreview.Body.String())
+	}
+
+	// Non-inline attachment files must not bypass max_downloads via /preview (with or without as=text).
+	env.writeUserFile(owner.ID, "media/archive.bin", payload)
+	binShare, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID:       owner.ID,
+		TargetRelPath: "media/archive.bin",
+		Mode:          shares.ModeToken,
+		Permission:    shares.PermViewer,
+		MaxDownloads:  &maxDL,
+	})
+	if err != nil {
+		t.Fatalf("create bin share: %v", err)
+	}
+	binPreview := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+binShare.Token+"/preview", nil, nil, nil)
+	if binPreview.Code != http.StatusForbidden {
+		t.Fatalf("attachment preview with max_downloads = %d, want 403 (%s)", binPreview.Code, binPreview.Body.String())
+	}
+	binPreviewText := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+binShare.Token+"/preview?as=text", nil, nil, nil)
+	if binPreviewText.Code != http.StatusForbidden {
+		t.Fatalf("attachment preview?as=text with max_downloads = %d, want 403 (%s)", binPreviewText.Code, binPreviewText.Body.String())
+	}
+
+	// Resume cookie issued for one file in a folder share must not work for another file.
+	folderShare, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID:       owner.ID,
+		TargetRelPath: "media",
+		Mode:          shares.ModeToken,
+		Permission:    shares.PermViewer,
+		MaxDownloads:  &maxDL,
+	})
+	if err != nil {
+		t.Fatalf("create folder share: %v", err)
+	}
+	folderDL := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+folderShare.Token+"/download?path=clip.mp4", nil, nil, nil)
+	if folderDL.Code != http.StatusOK {
+		t.Fatalf("folder download clip.mp4 = %d %s", folderDL.Code, folderDL.Body.String())
+	}
+	otherFileCont := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+folderShare.Token+"/download?path=archive.bin", nil, folderDL.Result().Cookies(), map[string]string{
+		"Range": "bytes=1-",
+	})
+	if otherFileCont.Code != http.StatusGone {
+		t.Fatalf("resume cookie reused on different file = %d, want 410 (%s)", otherFileCont.Code, otherFileCont.Body.String())
 	}
 
 	// Second full download is rejected.
@@ -1125,5 +1189,387 @@ func TestNonStreamingRequestDeadlinesSet(t *testing.T) {
 	}
 	if writeDur < 25*time.Second || writeDur > 35*time.Second {
 		t.Fatalf("unexpected write deadline offset: %v", writeDur)
+	}
+}
+
+func TestHeadOnDirectoryDownloadReturnsZipHeadersWithoutBody(t *testing.T) {
+	env := newTestEnv(t, nil)
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+	env.writeUserFile(alice.ID, "folder/a.txt", []byte("alpha"))
+	env.writeUserFile(alice.ID, "b.txt", []byte("beta"))
+	cookies := env.login("alice", "alice-pass-1")
+
+	for _, url := range []string{
+		"http://satchel.local/api/files/download?path=folder",
+		"http://satchel.local/api/files/download?paths=folder,b.txt",
+	} {
+		rec := env.doJSON(http.MethodHead, url, nil, cookies, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HEAD %s = %d, want 200", url, rec.Code)
+		}
+		if ct := rec.Header().Get("Content-Type"); ct != "application/zip" {
+			t.Fatalf("HEAD %s Content-Type = %q, want application/zip", url, ct)
+		}
+		if rec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s returned %d body bytes, want 0", url, rec.Body.Len())
+		}
+	}
+
+	sh, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "folder", Mode: shares.ModeToken, Permission: shares.PermViewer,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+	shareHead := env.doJSON(http.MethodHead, "http://satchel.local/api/s/"+sh.Token+"/download", nil, nil, nil)
+	if shareHead.Code != http.StatusOK {
+		t.Fatalf("HEAD share dir = %d, want 200", shareHead.Code)
+	}
+	if ct := shareHead.Header().Get("Content-Type"); ct != "application/zip" {
+		t.Fatalf("HEAD share dir Content-Type = %q, want application/zip", ct)
+	}
+	if shareHead.Body.Len() != 0 {
+		t.Fatalf("HEAD share dir returned %d body bytes, want 0", shareHead.Body.Len())
+	}
+	gotShare, err := env.shares.GetByID(context.Background(), alice.ID, sh.ID)
+	if err != nil {
+		t.Fatalf("get share: %v", err)
+	}
+	if gotShare.DownloadCount != 0 {
+		t.Fatalf("HEAD incremented download_count to %d, want 0", gotShare.DownloadCount)
+	}
+}
+
+func TestTrashKeepsQuotaUntilPermanentDeleteAndPreventsShareReactivation(t *testing.T) {
+	env := newTestEnv(t, nil)
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+	cookies := env.login("alice", "alice-pass-1")
+
+	mkRec := env.doJSON(http.MethodPost, "http://satchel.local/api/files/mkdir", map[string]string{
+		"parent_path": "", "name": "secret",
+	}, cookies, nil)
+	if mkRec.Code != http.StatusCreated {
+		t.Fatalf("mkdir secret = %d %s", mkRec.Code, mkRec.Body.String())
+	}
+	payload := []byte("0123456789abcdef")
+	code, resp := env.uploadChunked("http://satchel.local/api/uploads", "secret", "data.txt", payload, cookies)
+	if code != http.StatusOK {
+		t.Fatalf("upload = %d %s", code, string(resp))
+	}
+
+	sh, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "secret/data.txt", Mode: shares.ModeToken, Permission: shares.PermViewer,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+
+	getUsed := func() int64 {
+		t.Helper()
+		u, err := env.users.GetByID(context.Background(), alice.ID)
+		if err != nil {
+			t.Fatalf("get alice: %v", err)
+		}
+		return u.UsedBytes
+	}
+
+	// Delete to Trash must keep used_bytes unchanged.
+	delRec := env.doJSON(http.MethodPost, "http://satchel.local/api/files/delete", map[string]any{
+		"paths": []string{"secret"},
+	}, cookies, nil)
+	if delRec.Code != http.StatusOK {
+		t.Fatalf("delete = %d %s", delRec.Code, delRec.Body.String())
+	}
+	var delResp struct {
+		Deleted []storage.TrashItem `json:"deleted"`
+	}
+	_ = json.Unmarshal(delRec.Body.Bytes(), &delResp)
+	if len(delResp.Deleted) != 1 {
+		t.Fatalf("expected 1 trashed item, got %d", len(delResp.Deleted))
+	}
+	if got := getUsed(); got != int64(len(payload)) {
+		t.Fatalf("used_bytes after delete to trash = %d, want %d", got, len(payload))
+	}
+
+	// Recreating a file at the trashed path must NOT reactivate the share (both meta and access return 404).
+	env.writeUserFile(alice.ID, "secret/data.txt", []byte("recreated"))
+	metaRec := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+sh.Token, nil, nil, nil)
+	if metaRec.Code != http.StatusNotFound {
+		t.Fatalf("share meta after trash+recreate = %d, want 404 (%s)", metaRec.Code, metaRec.Body.String())
+	}
+	dlRec := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+sh.Token+"/download", nil, nil, nil)
+	if dlRec.Code != http.StatusNotFound {
+		t.Fatalf("share download after trash+recreate = %d, want 404 (%s)", dlRec.Code, dlRec.Body.String())
+	}
+
+	// Remove the recreated file before restoring so the original 16-byte secret folder restores to "secret".
+	_ = os.RemoveAll(filepath.Join(env.cfg.DataDir, "files", "users", alice.ID, "secret"))
+
+	// Restore must NOT double-increment used_bytes.
+	restRec := env.doJSON(http.MethodPost, "http://satchel.local/api/trash/restore", map[string]string{
+		"id": delResp.Deleted[0].ID,
+	}, cookies, nil)
+	if restRec.Code != http.StatusOK {
+		t.Fatalf("restore = %d %s", restRec.Code, restRec.Body.String())
+	}
+	if got := getUsed(); got != int64(len(payload)) {
+		t.Fatalf("used_bytes after restore = %d, want %d", got, len(payload))
+	}
+
+	// Delete via editor share must also keep owner's used_bytes until permanent deletion.
+	rootShare, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "", Mode: shares.ModeToken, Permission: shares.PermEditor,
+	})
+	if err != nil {
+		t.Fatalf("create root editor share: %v", err)
+	}
+	shDel := env.doJSON(http.MethodPost, "http://satchel.local/api/s/"+rootShare.Token+"/delete", map[string]any{
+		"paths": []string{"secret"},
+	}, nil, nil)
+	if shDel.Code != http.StatusOK {
+		t.Fatalf("share delete = %d %s", shDel.Code, shDel.Body.String())
+	}
+	if got := getUsed(); got != int64(len(payload)) {
+		t.Fatalf("used_bytes after share delete to trash = %d, want %d", got, len(payload))
+	}
+
+	// Permanently delete trash item -> decrements used_bytes and auto-revokes share.
+	trashListRec := env.doJSON(http.MethodGet, "http://satchel.local/api/trash", nil, cookies, nil)
+	var listResp struct {
+		Items []storage.TrashItem `json:"items"`
+	}
+	_ = json.Unmarshal(trashListRec.Body.Bytes(), &listResp)
+	if len(listResp.Items) != 1 {
+		t.Fatalf("expected 1 trash item, got %d", len(listResp.Items))
+	}
+	permDel := env.doJSON(http.MethodDelete, "http://satchel.local/api/trash/"+listResp.Items[0].ID, nil, cookies, nil)
+	if permDel.Code != http.StatusOK {
+		t.Fatalf("permanent trash delete = %d %s", permDel.Code, permDel.Body.String())
+	}
+	if got := getUsed(); got != 0 {
+		t.Fatalf("used_bytes after permanent delete = %d, want 0", got)
+	}
+
+	// Creating a new file at secret/data.txt must NOT reactivate the revoked share (410 Gone).
+	env.writeUserFile(alice.ID, "secret/data.txt", []byte("brand new"))
+	afterPermMeta := env.doJSON(http.MethodGet, "http://satchel.local/api/s/"+sh.Token, nil, nil, nil)
+	if afterPermMeta.Code != http.StatusGone {
+		t.Fatalf("share meta after permanent delete+recreate = %d, want 410 (%s)", afterPermMeta.Code, afterPermMeta.Body.String())
+	}
+}
+
+func TestConcurrentCopyRespectsQuota(t *testing.T) {
+	env := newTestEnv(t, nil)
+	quota := int64(130)
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-1", &quota)
+	cookies := env.login("alice", "alice-pass-1")
+
+	src := bytes.Repeat([]byte("a"), 60)
+	code, resp := env.uploadChunked("http://satchel.local/api/uploads", "", "src.bin", src, cookies)
+	if code != http.StatusOK {
+		t.Fatalf("seed upload = %d %s", code, string(resp))
+	}
+
+	// 60 used out of 130 quota -> room for only ONE 60-byte copy.
+	var mu sync.Mutex
+	counts := map[int]int{}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			rec := env.doJSON(http.MethodPost, "http://satchel.local/api/files/copy", map[string]any{
+				"paths":    []string{"src.bin"},
+				"dest_dir": "",
+			}, cookies, nil)
+			mu.Lock()
+			counts[rec.Code]++
+			mu.Unlock()
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if counts[http.StatusOK] != 1 || counts[http.StatusInsufficientStorage] != 3 {
+		t.Fatalf("concurrent copy status counts = %+v, want 200:1 and 507:3", counts)
+	}
+	u, err := env.users.GetByID(context.Background(), alice.ID)
+	if err != nil {
+		t.Fatalf("get alice: %v", err)
+	}
+	if u.UsedBytes != 120 {
+		t.Fatalf("used_bytes after concurrent copy = %d, want 120", u.UsedBytes)
+	}
+}
+
+func TestShareUploadScopeRevalidationAndAbort(t *testing.T) {
+	env := newTestEnv(t, nil)
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+	cookies := env.login("alice", "alice-pass-1")
+	env.writeUserFile(alice.ID, "shareA/sub/keep.txt", []byte("k"))
+	env.writeUserFile(alice.ID, "private/keep.txt", []byte("p"))
+
+	maxUp := int64(100)
+	sh, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID:        alice.ID,
+		TargetRelPath:  "shareA",
+		Mode:           shares.ModeToken,
+		Permission:     shares.PermEditor,
+		MaxUploadBytes: &maxUp,
+	})
+	if err != nil {
+		t.Fatalf("create editor share: %v", err)
+	}
+	base := "http://satchel.local/api/s/" + sh.Token
+
+	// Init upload in shareA/sub, then move shareA/sub -> private/sub (outside shareA).
+	initRec := env.doJSON(http.MethodPost, base+"/uploads", map[string]any{
+		"dest_rel_path": "sub",
+		"filename":      "drift.bin",
+		"total_size":    10,
+	}, nil, nil)
+	if initRec.Code != http.StatusCreated {
+		t.Fatalf("init drift upload = %d %s", initRec.Code, initRec.Body.String())
+	}
+	var driftSess struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(initRec.Body.Bytes(), &driftSess)
+
+	mvRec := env.doJSON(http.MethodPost, "http://satchel.local/api/files/move", map[string]any{
+		"paths":    []string{"shareA/sub"},
+		"dest_dir": "private",
+	}, cookies, nil)
+	if mvRec.Code != http.StatusOK {
+		t.Fatalf("move shareA/sub out = %d %s", mvRec.Code, mvRec.Body.String())
+	}
+
+	if rec := env.doJSON(http.MethodGet, base+"/uploads/"+driftSess.ID, nil, nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("GET drifted upload = %d, want 404", rec.Code)
+	}
+	putReq := httptest.NewRequest(http.MethodPut, base+"/uploads/"+driftSess.ID+"/chunks/0", bytes.NewReader(make([]byte, 10)))
+	putReq.RemoteAddr = "192.168.1.50:12345"
+	putRec := httptest.NewRecorder()
+	env.handler.ServeHTTP(putRec, putReq)
+	if putRec.Code != http.StatusNotFound {
+		t.Fatalf("PUT drifted upload chunk = %d, want 404", putRec.Code)
+	}
+	if rec := env.doJSON(http.MethodPost, base+"/uploads/"+driftSess.ID+"/complete", nil, nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("POST drifted upload complete = %d, want 404", rec.Code)
+	}
+	if rec := env.doJSON(http.MethodDelete, base+"/uploads/"+driftSess.ID, nil, nil, nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("DELETE drifted upload = %d, want 404", rec.Code)
+	}
+
+	// Clean up drifted session directly so we can test abort freeing reservation cleanly.
+	if err := env.storage.AbortUpload(context.Background(), driftSess.ID); err != nil {
+		t.Fatalf("cleanup drifted session: %v", err)
+	}
+
+	// Init upload consuming full 100B quota, verify DELETE frees reservation for next 100B upload.
+	full1 := env.doJSON(http.MethodPost, base+"/uploads", map[string]any{
+		"dest_rel_path": "",
+		"filename":      "full1.bin",
+		"total_size":    100,
+	}, nil, nil)
+	if full1.Code != http.StatusCreated {
+		t.Fatalf("init full1 = %d %s", full1.Code, full1.Body.String())
+	}
+	var s1 struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(full1.Body.Bytes(), &s1)
+
+	if rec := env.doJSON(http.MethodPost, base+"/uploads", map[string]any{
+		"dest_rel_path": "",
+		"filename":      "blocked.bin",
+		"total_size":    1,
+	}, nil, nil); rec.Code != http.StatusInsufficientStorage {
+		t.Fatalf("upload while quota reserved = %d, want 507", rec.Code)
+	}
+	if rec := env.doJSON(http.MethodDelete, base+"/uploads/"+s1.ID, nil, nil, nil); rec.Code != http.StatusOK {
+		t.Fatalf("abort share upload = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := env.doJSON(http.MethodPost, base+"/uploads", map[string]any{
+		"dest_rel_path": "",
+		"filename":      "full2.bin",
+		"total_size":    100,
+	}, nil, nil); rec.Code != http.StatusCreated {
+		t.Fatalf("init full2 after abort = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Viewer share must not be able to abort uploads.
+	viewerShare, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "shareA", Mode: shares.ModeToken, Permission: shares.PermViewer,
+	})
+	if err != nil {
+		t.Fatalf("create viewer share: %v", err)
+	}
+	if rec := env.doJSON(http.MethodDelete, "http://satchel.local/api/s/"+viewerShare.Token+"/uploads/"+s1.ID, nil, nil, nil); rec.Code != http.StatusForbidden {
+		t.Fatalf("viewer abort share upload = %d, want 403", rec.Code)
+	}
+}
+
+func TestUploadCompleteRateLimited(t *testing.T) {
+	dataDir := t.TempDir()
+	cfg := config.Config{
+		ListenAddr:          ":0",
+		DataDir:             dataDir,
+		CookieSecure:        "auto",
+		BaseURL:             "http://satchel.local",
+		ChunkBytes:          64 * 1024,
+		ShareMaxUploadBytes: 1024 * 1024,
+		ShareMaxFileBytes:   512 * 1024,
+		TrashDays:           30,
+	}
+	database, err := db.Open(dataDir)
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	t.Cleanup(func() { _ = database.Close() })
+
+	auditor := audit.NewLogger(database)
+	userStore := auth.NewUserStore(database)
+	sessionStore := auth.NewSessionStore(database, cfg.CookieSecure, cfg.TrustedProxies)
+	store := storage.NewManager(database, dataDir)
+	shareSvc := shares.NewService(database, store, userStore, cfg.ShareMaxUploadBytes, cfg.ShareMaxFileBytes)
+	h := api.NewHandler(api.Deps{
+		Cfg:      cfg,
+		DB:       database,
+		Audit:    auditor,
+		Users:    userStore,
+		Sessions: sessionStore,
+		UploadRL: auth.NewRateLimiter(1, time.Minute),
+		Storage:  store,
+		Shares:   shareSvc,
+	})
+	env := &testEnv{
+		t: t, cfg: cfg, db: database, audit: auditor,
+		users: userStore, sessions: sessionStore, storage: store, shares: shareSvc, handler: h,
+	}
+	alice := env.createUser("alice", "Alice", "user", "alice-pass-1", nil)
+	cookies := env.login("alice", "alice-pass-1")
+	env.writeUserFile(alice.ID, "drop/x.txt", []byte("x"))
+	sh, err := env.shares.Create(context.Background(), shares.CreateRequest{
+		OwnerID: alice.ID, TargetRelPath: "drop", Mode: shares.ModeToken, Permission: shares.PermUploader,
+	})
+	if err != nil {
+		t.Fatalf("create uploader share: %v", err)
+	}
+
+	// Exhaust 1 token via user complete endpoint.
+	r1 := env.doJSON(http.MethodPost, "http://satchel.local/api/uploads/missing/complete", nil, cookies, nil)
+	if r1.Code != http.StatusNotFound {
+		t.Fatalf("first user complete = %d, want 404", r1.Code)
+	}
+	r2 := env.doJSON(http.MethodPost, "http://satchel.local/api/uploads/missing/complete", nil, cookies, nil)
+	if r2.Code != http.StatusTooManyRequests {
+		t.Fatalf("second user complete = %d, want 429", r2.Code)
+	}
+	r3 := env.doJSON(http.MethodPost, "http://satchel.local/api/s/"+sh.Token+"/uploads/missing/complete", nil, nil, nil)
+	if r3.Code != http.StatusTooManyRequests {
+		t.Fatalf("share complete while limited = %d, want 429", r3.Code)
 	}
 }

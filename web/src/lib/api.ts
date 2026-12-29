@@ -380,6 +380,15 @@ export const api = {
       },
     );
   },
+  abortShareUpload(token: string, id: string) {
+    return request<{ ok: boolean }>(
+      `/api/s/${encodeURIComponent(token)}/uploads/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+        skipUnauthorizedHandler: true,
+      },
+    );
+  },
 
   // Admin
   adminListUsers() {

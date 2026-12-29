@@ -698,6 +698,14 @@ func (s *Service) ResolveAccess(ctx context.Context, token string, user *auth.Us
 		return ResolvedAccess{}, http.StatusForbidden, ErrForbidden
 	}
 
+	trashedPaths, err := s.loadTrashPaths(ctx, sh.OwnerID)
+	if err != nil {
+		return ResolvedAccess{}, http.StatusInternalServerError, err
+	}
+	if isTrashed(sh.TargetRelPath, trashedPaths) {
+		return ResolvedAccess{}, http.StatusNotFound, ErrNotFound
+	}
+
 	if _, err := s.store.Stat(ctx, sh.OwnerID, sh.TargetRelPath); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return ResolvedAccess{}, http.StatusNotFound, ErrNotFound
@@ -810,6 +818,53 @@ func (s *Service) SyncPathsOnMove(ctx context.Context, ownerID, oldRel, newRel s
 			upd.newPath, upd.id, ownerID,
 		); err != nil {
 			return fmt.Errorf("sync child share path %s: %w", upd.id, err)
+		}
+	}
+
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE upload_sessions SET dest_rel_path = ? WHERE owner_id = ? AND dest_rel_path = ?`,
+		newClean, ownerID, oldClean,
+	); err != nil {
+		return fmt.Errorf("sync exact upload session path: %w", err)
+	}
+
+	upRows, err := tx.QueryContext(
+		ctx,
+		`SELECT id, dest_rel_path FROM upload_sessions WHERE owner_id = ? AND dest_rel_path LIKE ? ESCAPE '\'`,
+		ownerID, likePattern,
+	)
+	if err != nil {
+		return fmt.Errorf("query child upload session paths: %w", err)
+	}
+	var upUpdates []pathUpdate
+	for upRows.Next() {
+		var id, dest string
+		if err := upRows.Scan(&id, &dest); err != nil {
+			upRows.Close()
+			return fmt.Errorf("scan child upload session path: %w", err)
+		}
+		if !strings.HasPrefix(dest, prefix) {
+			continue
+		}
+		upUpdates = append(upUpdates, pathUpdate{
+			id:      id,
+			newPath: newClean + strings.TrimPrefix(dest, oldClean),
+		})
+	}
+	if err := upRows.Err(); err != nil {
+		upRows.Close()
+		return fmt.Errorf("iterate child upload session paths: %w", err)
+	}
+	upRows.Close()
+
+	for _, upd := range upUpdates {
+		if _, err := tx.ExecContext(
+			ctx,
+			`UPDATE upload_sessions SET dest_rel_path = ? WHERE id = ? AND owner_id = ?`,
+			upd.newPath, upd.id, ownerID,
+		); err != nil {
+			return fmt.Errorf("sync child upload session path %s: %w", upd.id, err)
 		}
 	}
 

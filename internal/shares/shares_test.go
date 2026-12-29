@@ -678,3 +678,81 @@ func TestInvalidPathTargetMarkedBrokenAndForbidden(t *testing.T) {
 		t.Fatalf("invalid-path target ResolveAccess: expected 403 ErrForbidden, got status=%d err=%v", status, err)
 	}
 }
+
+func TestSyncPathsOnMoveUpdatesUploadSessions(t *testing.T) {
+	env := newTestEnv(t)
+	now := time.Now().UTC().Format(time.RFC3339)
+	exp := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+
+	insertUpload := func(id, destRel string) {
+		t.Helper()
+		if _, err := env.db.Exec(
+			`INSERT INTO upload_sessions (id, owner_id, dest_rel_path, filename, total_size, chunk_size, total_chunks, received_chunks, created_at, expires_at)
+			 VALUES (?, ?, ?, 'f.bin', 10, 10, 1, '[]', ?, ?)`,
+			id, env.owner.ID, destRel, now, exp,
+		); err != nil {
+			t.Fatalf("insert upload %s: %v", id, err)
+		}
+	}
+	getDest := func(id string) string {
+		t.Helper()
+		var dest string
+		if err := env.db.QueryRow(`SELECT dest_rel_path FROM upload_sessions WHERE id = ?`, id).Scan(&dest); err != nil {
+			t.Fatalf("query upload %s: %v", id, err)
+		}
+		return dest
+	}
+
+	insertUpload("u-root", "projects")
+	insertUpload("u-child", "projects/a/sub")
+	insertUpload("u-sibling", "projects2")
+	insertUpload("u-case", "Projects/a")
+	insertUpload("u-wild", "p_100%/sub")
+	insertUpload("u-trap", "px1000/sub")
+
+	if err := env.svc.SyncPathsOnMove(env.ctx, env.owner.ID, "projects", "archive/projects"); err != nil {
+		t.Fatalf("sync projects: %v", err)
+	}
+	if err := env.svc.SyncPathsOnMove(env.ctx, env.owner.ID, "p_100%", "moved/p_100%"); err != nil {
+		t.Fatalf("sync wildcard: %v", err)
+	}
+
+	cases := map[string]string{
+		"u-root":    "archive/projects",
+		"u-child":   "archive/projects/a/sub",
+		"u-sibling": "projects2",
+		"u-case":    "Projects/a",
+		"u-wild":    "moved/p_100%/sub",
+		"u-trap":    "px1000/sub",
+	}
+	for id, want := range cases {
+		if got := getDest(id); got != want {
+			t.Errorf("upload %s dest_rel_path = %q, want %q", id, got, want)
+		}
+	}
+}
+
+func TestResolveAccessRejectsTrashedPathEvenIfRecreated(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeFile(t, env.owner.ID, "docs/sub/report.txt", "original")
+
+	sh, err := env.svc.Create(env.ctx, CreateRequest{
+		OwnerID:       env.owner.ID,
+		TargetRelPath: "docs/sub/report.txt",
+		Mode:          ModeToken,
+		Permission:    PermViewer,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+
+	if _, _, err := env.store.MoveToTrash(env.ctx, env.owner.ID, "docs/sub", env.owner.ID, 30); err != nil {
+		t.Fatalf("trash docs/sub: %v", err)
+	}
+	// Recreate a brand-new file at the exact same path while old folder is still in Trash.
+	env.writeFile(t, env.owner.ID, "docs/sub/report.txt", "new-private-file")
+
+	if _, status, err := env.svc.ResolveAccess(env.ctx, sh.Token, nil, "", ""); status != http.StatusNotFound || !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ResolveAccess on trashed+recreated path = (status=%d, err=%v), want (404, ErrNotFound)", status, err)
+	}
+}

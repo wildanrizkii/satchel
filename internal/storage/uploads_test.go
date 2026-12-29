@@ -496,8 +496,63 @@ func TestUploadRejectsInvalidChunkSizeAndSHA256Mismatch(t *testing.T) {
 	if used := getUserUsedBytes(t, m, ownerID); used != 0 {
 		t.Fatalf("used_bytes = %d, want 0", used)
 	}
-	if err := m.AbortUpload(ctx, sess.ID); err != nil {
-		t.Fatalf("AbortUpload: %v", err)
+	if _, err := m.GetUploadSession(ctx, sess.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected session deleted on checksum mismatch, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(m.uploadsDir(), sess.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected upload temp dir deleted on checksum mismatch, got %v", err)
+	}
+}
+
+func TestCleanupExpiresIdleZeroChunkUploadsAfter30Min(t *testing.T) {
+	m, database, dataDir, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	idleOld, err := m.InitUpload(ctx, UploadInitRequest{
+		OwnerID: ownerID, Filename: "idle-old.bin", TotalSize: 10, ChunkSize: 10,
+	})
+	if err != nil {
+		t.Fatalf("InitUpload idleOld: %v", err)
+	}
+	idleFresh, err := m.InitUpload(ctx, UploadInitRequest{
+		OwnerID: ownerID, Filename: "idle-fresh.bin", TotalSize: 10, ChunkSize: 10,
+	})
+	if err != nil {
+		t.Fatalf("InitUpload idleFresh: %v", err)
+	}
+	inProgress, err := m.InitUpload(ctx, UploadInitRequest{
+		OwnerID: ownerID, Filename: "progress.bin", TotalSize: 20, ChunkSize: 10,
+	})
+	if err != nil {
+		t.Fatalf("InitUpload inProgress: %v", err)
+	}
+	if _, err := m.WriteChunk(ctx, inProgress.ID, 0, bytes.NewReader(make([]byte, 10))); err != nil {
+		t.Fatalf("WriteChunk inProgress: %v", err)
+	}
+
+	olderThan30m := time.Now().UTC().Add(-31 * time.Minute).Format(time.RFC3339)
+	recent := time.Now().UTC().Add(-10 * time.Minute).Format(time.RFC3339)
+	if _, err := database.Exec(`UPDATE upload_sessions SET created_at = ? WHERE id IN (?, ?)`, olderThan30m, idleOld.ID, inProgress.ID); err != nil {
+		t.Fatalf("backdate created_at: %v", err)
+	}
+	if _, err := database.Exec(`UPDATE upload_sessions SET created_at = ? WHERE id = ?`, recent, idleFresh.ID); err != nil {
+		t.Fatalf("set recent created_at: %v", err)
+	}
+
+	if _, err := m.CleanupExpiredUploads(ctx); err != nil {
+		t.Fatalf("CleanupExpiredUploads: %v", err)
+	}
+	if _, err := m.GetUploadSession(ctx, idleOld.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected idle >30m session expired, got %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "uploads", idleOld.ID)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected idle >30m temp dir removed, got %v", err)
+	}
+	if _, err := m.GetUploadSession(ctx, idleFresh.ID); err != nil {
+		t.Fatalf("expected idle <30m session kept, got %v", err)
+	}
+	if _, err := m.GetUploadSession(ctx, inProgress.ID); err != nil {
+		t.Fatalf("expected in-progress session kept, got %v", err)
 	}
 }
 

@@ -57,9 +57,10 @@ type server struct {
 	shareRL   *auth.RateLimiter
 	shareIPRL *auth.RateLimiter
 	uploadRL  *auth.RateLimiter
-	storage  *storage.Manager
-	shares   *shares.Service
-	staticFS fs.FS
+	dlResume  *downloadResumeStore
+	storage   *storage.Manager
+	shares    *shares.Service
+	staticFS  fs.FS
 }
 
 func NewHandler(d Deps) http.Handler {
@@ -87,7 +88,8 @@ func NewHandler(d Deps) http.Handler {
 		shareRL:   shareRL,
 		shareIPRL: auth.NewRateLimiter(100, 15*time.Minute),
 		uploadRL:  uploadRL,
-		storage:  d.Storage,
+		dlResume:  newDownloadResumeStore(),
+		storage:   d.Storage,
 		shares:   d.Shares,
 		staticFS: d.StaticFS,
 	}

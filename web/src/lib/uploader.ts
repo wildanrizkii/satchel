@@ -122,6 +122,14 @@ async function completeSession(
   return api.completeUpload(sessionId, signal);
 }
 
+async function abortSession(target: UploadTarget, sessionId: string): Promise<void> {
+  if (target.kind === "share") {
+    await api.abortShareUpload(target.token, sessionId);
+  } else {
+    await api.abortUpload(sessionId);
+  }
+}
+
 export async function uploadFileChunked(options: UploadFileOptions): Promise<UploadCompleteResponse> {
   const { file, target, signal, onSession, onProgress } = options;
   const concurrency = Math.max(1, Math.min(options.concurrency ?? DEFAULT_CONCURRENCY, 4));
@@ -229,9 +237,7 @@ export async function uploadFileChunked(options: UploadFileOptions): Promise<Upl
     }
 
     if (firstError !== null) {
-      if (target.kind === "drive") {
-        void api.abortUpload(session.id).catch(() => {});
-      }
+      void abortSession(target, session.id).catch(() => {});
       throw firstError;
     }
   }
@@ -239,8 +245,8 @@ export async function uploadFileChunked(options: UploadFileOptions): Promise<Upl
   try {
     return await completeSession(target, session.id, signal);
   } catch (err) {
-    if (isAbortError(err) && target.kind === "drive") {
-      void api.abortUpload(session.id).catch(() => {});
+    if (isAbortError(err)) {
+      void abortSession(target, session.id).catch(() => {});
     }
     throw err;
   }
