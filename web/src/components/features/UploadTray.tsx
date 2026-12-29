@@ -23,19 +23,19 @@ export interface UploadTrayProps {
 function getStatusLabel(task: UploadTask): string {
   switch (task.status) {
     case "queued":
-      return "Menunggu";
+      return "Queued";
     case "initializing":
-      return "Menyiapkan...";
+      return "Preparing...";
     case "uploading":
       return `${formatBytes(task.uploadedBytes)} / ${formatBytes(task.totalBytes)} (${task.progress}%)`;
     case "completing":
-      return "Menyelesaikan...";
+      return "Finalizing...";
     case "done":
-      return "Selesai";
+      return "Completed";
     case "cancelled":
-      return "Dibatalkan";
+      return "Cancelled";
     case "error":
-      return task.error || "Gagal mengunggah";
+      return task.error || "Upload failed";
   }
 }
 
@@ -57,16 +57,16 @@ export function UploadTray({ tasks, onRetry, onCancel, onClearFinished }: Upload
     (t) => t.status === "done" || t.status === "error" || t.status === "cancelled",
   ).length;
 
-  let heading = `${doneCount} unggahan selesai`;
+  let heading = `${doneCount} ${doneCount === 1 ? "upload" : "uploads"} completed`;
   if (activeCount > 0) {
-    heading = `Mengunggah ${activeCount} file`;
+    heading = `Uploading ${activeCount} ${activeCount === 1 ? "file" : "files"}`;
   } else if (errorCount > 0) {
-    heading = `${errorCount} unggahan gagal`;
+    heading = `${errorCount} ${errorCount === 1 ? "upload" : "uploads"} failed`;
   }
 
   return (
     <section
-      aria-label="Antrean unggahan"
+      aria-label="Upload queue"
       className="fixed bottom-3 right-3 left-3 sm:left-auto sm:bottom-4 sm:right-4 sm:w-[360px] z-40 rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-dialog)] overflow-hidden"
     >
       <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-[var(--surface-elevated)] border-b border-[var(--border)]">
@@ -98,14 +98,14 @@ export function UploadTray({ tasks, onRetry, onCancel, onClearFinished }: Upload
               className="min-h-[36px] sm:min-h-[28px] px-2 text-xs text-[var(--fg-muted)]"
               onClick={onClearFinished}
             >
-              Bersihkan
+              Clear
             </Button>
           )}
           <Button
             variant="ghost"
             size="icon"
             className="min-h-[36px] min-w-[36px] sm:min-h-[28px] sm:min-w-[28px]"
-            aria-label={collapsed ? "Perluas daftar unggahan" : "Ciutkan daftar unggahan"}
+            aria-label={collapsed ? "Expand upload queue" : "Collapse upload queue"}
             aria-expanded={!collapsed}
             onClick={() => setCollapsed((prev) => !prev)}
           >
@@ -120,7 +120,7 @@ export function UploadTray({ tasks, onRetry, onCancel, onClearFinished }: Upload
               variant="ghost"
               size="icon"
               className="min-h-[36px] min-w-[36px] sm:min-h-[28px] sm:min-w-[28px]"
-              aria-label="Tutup panel unggahan"
+              aria-label="Close upload queue"
               onClick={onClearFinished}
             >
               <X className="h-4 w-4" aria-hidden="true" />
@@ -169,7 +169,7 @@ export function UploadTray({ tasks, onRetry, onCancel, onClearFinished }: Upload
                         variant="ghost"
                         size="icon"
                         className="min-h-[36px] min-w-[36px] sm:min-h-[28px] sm:min-w-[28px]"
-                        aria-label={`Coba lagi unggah ${task.file.name}`}
+                        aria-label={`Retry uploading ${task.file.name}`}
                         onClick={() => onRetry(task.id)}
                       >
                         <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
@@ -180,7 +180,7 @@ export function UploadTray({ tasks, onRetry, onCancel, onClearFinished }: Upload
                         variant="ghost"
                         size="icon"
                         className="min-h-[36px] min-w-[36px] sm:min-h-[28px] sm:min-w-[28px]"
-                        aria-label={`Batalkan unggah ${task.file.name}`}
+                        aria-label={`Cancel uploading ${task.file.name}`}
                         onClick={() => onCancel(task.id)}
                       >
                         <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -192,7 +192,7 @@ export function UploadTray({ tasks, onRetry, onCancel, onClearFinished }: Upload
                 {(isActive || task.status === "done") && (
                   <div
                     role="progressbar"
-                    aria-label={`Progres unggah ${task.file.name}`}
+                    aria-label={`Upload progress for ${task.file.name}`}
                     aria-valuenow={task.progress}
                     aria-valuemin={0}
                     aria-valuemax={100}
@@ -200,7 +200,7 @@ export function UploadTray({ tasks, onRetry, onCancel, onClearFinished }: Upload
                   >
                     <div
                       className={cn(
-                        "h-full rounded-full transition-[width] duration-200",
+                        "h-full rounded-full transition-[width] duration-150",
                         task.status === "done" ? "bg-[var(--success)]" : "bg-[var(--accent)]",
                       )}
                       style={{ width: `${task.status === "initializing" ? 8 : task.progress}%` }}

@@ -1,6 +1,6 @@
 const BYTE_UNITS = ["B", "KB", "MB", "GB", "TB"];
 
-const dateTimeFormatter = new Intl.DateTimeFormat("id-ID", {
+const dateTimeFormatter = new Intl.DateTimeFormat("en-GB", {
   day: "2-digit",
   month: "short",
   year: "numeric",
@@ -8,7 +8,7 @@ const dateTimeFormatter = new Intl.DateTimeFormat("id-ID", {
   minute: "2-digit",
 });
 
-const shortDateFormatter = new Intl.DateTimeFormat("id-ID", {
+const shortDateFormatter = new Intl.DateTimeFormat("en-GB", {
   day: "2-digit",
   month: "short",
   year: "numeric",
@@ -47,14 +47,14 @@ export function formatRelativeTime(iso: string | null | undefined): string {
 
   const diffSeconds = Math.round((Date.now() - date.getTime()) / 1000);
   if (diffSeconds < 0) return formatDateTime(iso);
-  if (diffSeconds < 45) return "Baru saja";
+  if (diffSeconds < 45) return "Just now";
   const diffMinutes = Math.floor(diffSeconds / 60);
-  if (diffMinutes < 60) return `${diffMinutes} mnt lalu`;
+  if (diffMinutes < 60) return `${diffMinutes} min ago`;
   const diffHours = Math.floor(diffMinutes / 60);
-  if (diffHours < 24) return `${diffHours} jam lalu`;
+  if (diffHours < 24) return `${diffHours} hr ago`;
   const diffDays = Math.floor(diffHours / 24);
-  if (diffDays === 1) return "Kemarin";
-  if (diffDays < 30) return `${diffDays} hari lalu`;
+  if (diffDays === 1) return "Yesterday";
+  if (diffDays < 30) return `${diffDays} days ago`;
   return formatDate(iso);
 }
 
@@ -82,7 +82,6 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   textarea.style.pointerEvents = "none";
 
   const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-  // Mount inside any active modal dialog so focus traps allow selection/copy.
   const container = (previousFocus?.closest('[role="dialog"]') as HTMLElement | null) ?? document.body;
   container.appendChild(textarea);
 

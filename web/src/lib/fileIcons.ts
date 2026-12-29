@@ -12,7 +12,7 @@ import {
 import type { EntryKind } from "../types";
 
 export function getEntryIcon(entry: { name: string; kind: EntryKind }) {
-  if (entry.kind === "dir") return { Icon: Folder, colorClass: "text-[var(--accent)]" };
+  if (entry.kind === "dir") return { Icon: Folder, colorClass: "text-[var(--fg-muted)]" };
   const ext = entry.name.includes(".")
     ? entry.name.slice(entry.name.lastIndexOf(".")).toLowerCase()
     : "";

@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Copy, Link2, Loader2, Search, Users, X } from "lucide-react";
+import { Check, Copy, Globe, Link2, Loader2, Search, Users, X } from "lucide-react";
 import { useEffect, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { api } from "../../lib/api";
@@ -13,6 +13,7 @@ import type {
   SharePermission,
   UpdateShareInput,
 } from "../../types";
+import { Avatar } from "../ui/Avatar";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Dialog, DialogContent } from "../ui/Dialog";
@@ -23,9 +24,9 @@ import { Switch } from "../ui/Switch";
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 
 export const SHARE_PERMISSION_LABELS: Record<SharePermission, string> = {
-  viewer: "Lihat & Unduh",
-  uploader: "Unggah",
-  editor: "Editor",
+  viewer: "Can View",
+  uploader: "Can Upload",
+  editor: "Can Edit",
 };
 
 export function buildShareUrl(token: string, baseUrl?: string): string {
@@ -50,7 +51,7 @@ function fromDatetimeLocalValue(value: string): { value: string | null; error: s
   if (!value.trim()) return { value: null, error: null };
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) {
-    return { value: null, error: "Format tanggal dan waktu tidak valid." };
+    return { value: null, error: "Invalid date and time format." };
   }
   return { value: d.toISOString(), error: null };
 }
@@ -67,7 +68,7 @@ function parseOptionalGbToBytes(raw: string): { value: number | null; error?: st
   if (!trimmed) return { value: null };
   const num = Number(trimmed);
   if (!Number.isFinite(num) || num < 0) {
-    return { value: null, error: "Masukkan angka GB yang valid (>= 0)." };
+    return { value: null, error: "Enter a valid number in GB (>= 0)." };
   }
   return { value: Math.round(num * BYTES_PER_GB) };
 }
@@ -77,7 +78,7 @@ function parseOptionalInt(raw: string): { value: number | null; error?: string }
   if (!trimmed) return { value: null };
   const num = Number(trimmed);
   if (!Number.isInteger(num) || num < 0) {
-    return { value: null, error: "Masukkan bilangan bulat >= 0." };
+    return { value: null, error: "Enter a whole number >= 0." };
   }
   return { value: num };
 }
@@ -102,10 +103,10 @@ export interface ShareDialogProps {
 }
 
 const OVERRIDE_OPTIONS: SelectOption[] = [
-  { value: "default", label: "Ikut default" },
-  { value: "viewer", label: "Viewer" },
-  { value: "uploader", label: "Uploader" },
-  { value: "editor", label: "Editor" },
+  { value: "default", label: "Default role" },
+  { value: "viewer", label: "Can view" },
+  { value: "uploader", label: "Can upload" },
+  { value: "editor", label: "Can edit" },
 ];
 
 export function ShareDialog({
@@ -187,7 +188,7 @@ export function ShareDialog({
     if (!open || mode !== "users") return;
     const timer = window.setTimeout(() => {
       setDebouncedQuery(userSearch.trim());
-    }, 250);
+    }, 220);
     return () => window.clearTimeout(timer);
   }, [mode, open, userSearch]);
 
@@ -203,13 +204,13 @@ export function ShareDialog({
   );
 
   const permissionOptions: SelectOption[] = [
-    { value: "viewer", label: "Viewer (Lihat & Unduh)" },
+    { value: "viewer", label: "Can view (View & Download)" },
     {
       value: "uploader",
-      label: "Uploader (Unggah saja / Drop-box)",
+      label: "Can upload (Drop-box)",
       disabled: targetKind === "file" && permission !== "uploader",
     },
-    { value: "editor", label: "Editor (Kelola Penuh)" },
+    { value: "editor", label: "Can edit (Full management)" },
   ];
 
   const allowsUpload = permission === "uploader" || permission === "editor";
@@ -221,10 +222,10 @@ export function ShareDialog({
     const ok = await copyTextToClipboard(activeShareUrl);
     if (ok) {
       setCopied(true);
-      toast.success("Tautan disalin ke clipboard.");
+      toast.success("Share link copied to clipboard.");
       window.setTimeout(() => setCopied(false), 2000);
     } else {
-      toast.error("Gagal menyalin tautan. Salin secara manual.");
+      toast.error("Failed to copy link. Copy it manually.");
     }
   };
 
@@ -259,23 +260,23 @@ export function ShareDialog({
     mutationFn: async () => {
       const parsedExpiry = fromDatetimeLocalValue(expiresAt);
       if (parsedExpiry.error) {
-        throw new Error(`Kedaluwarsa: ${parsedExpiry.error}`);
+        throw new Error(`Expiration: ${parsedExpiry.error}`);
       }
       const parsedMaxDownloads = parseOptionalInt(maxDownloads);
       if (parsedMaxDownloads.error) {
-        throw new Error(`Batas unduhan: ${parsedMaxDownloads.error}`);
+        throw new Error(`Download limit: ${parsedMaxDownloads.error}`);
       }
       const parsedMaxUpload = parseOptionalGbToBytes(maxUploadGb);
       if (parsedMaxUpload.error) {
-        throw new Error(`Batas total unggahan: ${parsedMaxUpload.error}`);
+        throw new Error(`Total upload cap: ${parsedMaxUpload.error}`);
       }
       const parsedMaxFile = parseOptionalGbToBytes(maxFileSizeGb);
       if (parsedMaxFile.error) {
-        throw new Error(`Batas ukuran per file: ${parsedMaxFile.error}`);
+        throw new Error(`Max file size: ${parsedMaxFile.error}`);
       }
 
       if (mode === "users" && selectedUsers.length === 0) {
-        throw new Error("Pilih minimal satu pengguna untuk dibagikan.");
+        throw new Error("Select at least one collaborator to share with.");
       }
 
       const usersPayload =
@@ -323,7 +324,7 @@ export function ShareDialog({
       }
 
       if (!target) {
-        throw new Error("Item yang akan dibagikan tidak ditemukan.");
+        throw new Error("Item to share was not specified.");
       }
 
       return api.createShare({
@@ -341,17 +342,18 @@ export function ShareDialog({
     },
     onSuccess: (saved) => {
       void queryClient.invalidateQueries({ queryKey: ["shares"] });
+      void queryClient.invalidateQueries({ queryKey: ["notifications"] });
       onSaved?.(saved);
       if (isEditing) {
-        toast.success("Pengaturan berbagi diperbarui.");
+        toast.success("Sharing permissions updated.");
         onOpenChange(false);
       } else {
         setCreatedShare(saved);
-        toast.success("Tautan berbagi berhasil dibuat.");
+        toast.success("Share link created.");
       }
     },
     onError: (err) => {
-      setFormError(err instanceof Error ? err.message : "Gagal menyimpan pengaturan berbagi.");
+      setFormError(err instanceof Error ? err.message : "Failed to save share settings.");
     },
   });
 
@@ -365,20 +367,16 @@ export function ShareDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         size="md"
-        title={isEditing ? `Kelola berbagi: ${targetName}` : `Bagikan "${targetName}"`}
-        description={
-          isEditing
-            ? "Perbarui izin akses, masa berlaku, atau batasan tautan berbagi."
-            : "Pilih siapa yang dapat mengakses item ini dan izin apa yang diberikan."
-        }
+        title={isEditing ? `Manage access: "${targetName}"` : `Share "${targetName}"`}
+        description="Invite collaborators, manage role permissions, or create a shareable link."
       >
         {createdShare ? (
           <div className="space-y-4">
-            <div className="rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] p-3.5 space-y-2">
+            <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)] p-4 space-y-2.5">
               <div className="flex flex-wrap items-center gap-2">
-                <Badge variant="success">Tautan aktif</Badge>
+                <Badge variant="success">Link active</Badge>
                 <Badge variant="neutral">
-                  {createdShare.mode === "users" ? "Khusus User" : "Link Bertoken"}
+                  {createdShare.mode === "users" ? "Specific People" : "Anyone with link"}
                 </Badge>
                 <Badge variant="accent">
                   {SHARE_PERMISSION_LABELS[createdShare.permission]}
@@ -388,7 +386,7 @@ export function ShareDialog({
                 <Input
                   readOnly
                   value={activeShareUrl}
-                  aria-label="URL tautan berbagi"
+                  aria-label="Share link URL"
                   className="font-mono text-xs bg-[var(--surface)]"
                   onFocus={(e) => e.currentTarget.select()}
                 />
@@ -398,23 +396,23 @@ export function ShareDialog({
                   ) : (
                     <Copy className="h-4 w-4" aria-hidden="true" />
                   )}
-                  {copied ? "Disalin" : "Salin Tautan"}
+                  {copied ? "Copied" : "Copy Link"}
                 </Button>
               </div>
             </div>
 
             <div className="flex justify-end">
               <Button variant="secondary" onClick={() => onOpenChange(false)}>
-                Selesai
+                Done
               </Button>
             </div>
           </div>
         ) : (
           <form onSubmit={handleSubmit} className="space-y-4">
             {isEditing && activeShareUrl && (
-              <div className="rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3 space-y-1.5">
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--bg)] p-3 space-y-1.5">
                 <Label htmlFor="existing-share-url" className="text-xs text-[var(--fg-muted)]">
-                  Tautan berbagi
+                  Share link
                 </Label>
                 <div className="flex flex-col sm:flex-row gap-2">
                   <Input
@@ -430,32 +428,32 @@ export function ShareDialog({
                     ) : (
                       <Copy className="h-4 w-4" aria-hidden="true" />
                     )}
-                    {copied ? "Disalin" : "Salin"}
+                    {copied ? "Copied" : "Copy Link"}
                   </Button>
                 </div>
               </div>
             )}
 
             <div className="space-y-1.5">
-              <span className="block text-sm font-medium text-[var(--fg)]">Mode akses</span>
+              <span className="block text-sm font-medium text-[var(--fg)]">General access</span>
               {isEditing ? (
-                <div className="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--surface-elevated)] px-3 py-2 text-sm text-[var(--fg)]">
+                <div className="inline-flex items-center gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2 text-sm text-[var(--fg)]">
                   {mode === "users" ? (
                     <>
                       <Users className="h-4 w-4 text-[var(--fg-muted)]" aria-hidden="true" />
-                      <span>Khusus user tertentu (wajib login)</span>
+                      <span>Specific people (Sign-in required)</span>
                     </>
                   ) : (
                     <>
-                      <Link2 className="h-4 w-4 text-[var(--fg-muted)]" aria-hidden="true" />
-                      <span>Siapa pun dengan link bertoken</span>
+                      <Globe className="h-4 w-4 text-[var(--accent)]" aria-hidden="true" />
+                      <span>Anyone with the link</span>
                     </>
                   )}
                 </div>
               ) : (
                 <div
                   role="radiogroup"
-                  aria-label="Mode akses berbagi"
+                  aria-label="General access mode"
                   className="grid grid-cols-1 sm:grid-cols-2 gap-2"
                 >
                   <button
@@ -476,10 +474,10 @@ export function ShareDialog({
                     <Users className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                     <span className="min-w-0">
                       <span className="block text-sm font-medium text-[var(--fg)]">
-                        Khusus user tertentu
+                        Specific people
                       </span>
                       <span className="block text-xs text-[var(--fg-muted)]">
-                        Wajib login untuk membuka
+                        Workspace collaborators only
                       </span>
                     </span>
                   </button>
@@ -502,10 +500,10 @@ export function ShareDialog({
                     <Link2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                     <span className="min-w-0">
                       <span className="block text-sm font-medium text-[var(--fg)]">
-                        Link bertoken
+                        Anyone with the link
                       </span>
                       <span className="block text-xs text-[var(--fg-muted)]">
-                        Siapa pun yang punya tautan
+                        Public link with optional limits
                       </span>
                     </span>
                   </button>
@@ -514,7 +512,7 @@ export function ShareDialog({
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="share-permission-select">Izin default</Label>
+              <Label htmlFor="share-permission-select">Default role</Label>
               <Select
                 id="share-permission-select"
                 value={permission}
@@ -525,7 +523,7 @@ export function ShareDialog({
 
             {mode === "users" && (
               <div className="space-y-2.5">
-                <Label htmlFor="share-user-search">Tambahkan pengguna</Label>
+                <Label htmlFor="share-user-search">Add people</Label>
                 <div className="relative">
                   <Search
                     className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-[var(--fg-muted)]"
@@ -535,26 +533,26 @@ export function ShareDialog({
                     id="share-user-search"
                     value={userSearch}
                     onChange={(e) => setUserSearch(e.target.value)}
-                    placeholder="Cari nama atau username..."
+                    placeholder="Search by name or username..."
                     className="pl-9"
                     autoComplete="off"
                   />
                 </div>
 
                 {userSearch.trim().length > 0 && (
-                  <div className="max-h-44 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-sm">
+                  <div className="max-h-44 overflow-y-auto rounded-lg border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]">
                     {userSearch.trim() !== debouncedQuery || directoryQuery.isLoading ? (
                       <div className="flex items-center gap-2 px-3 py-2.5 text-xs text-[var(--fg-muted)]">
                         <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                        Mencari pengguna...
+                        Searching users...
                       </div>
                     ) : directoryQuery.isError ? (
                       <p className="px-3 py-2.5 text-xs text-[var(--danger-soft-fg)]">
-                        Gagal mencari pengguna.
+                        Failed to search users.
                       </p>
                     ) : filteredDirectory.length === 0 ? (
                       <p className="px-3 py-2.5 text-xs text-[var(--fg-muted)]">
-                        Tidak ada pengguna yang cocok.
+                        No matching users found.
                       </p>
                     ) : (
                       <ul className="divide-y divide-[var(--border)]">
@@ -565,8 +563,15 @@ export function ShareDialog({
                               onClick={() => addUser(entry)}
                               className="flex w-full min-h-[44px] sm:min-h-[38px] items-center justify-between gap-2 px-3 text-left text-sm hover:bg-[var(--surface-elevated)]"
                             >
-                              <span className="truncate font-medium text-[var(--fg)]">
-                                {entry.display_name || entry.username}
+                              <span className="flex min-w-0 items-center gap-2">
+                                <Avatar
+                                  displayName={entry.display_name}
+                                  username={entry.username}
+                                  size="sm"
+                                />
+                                <span className="truncate font-medium text-[var(--fg)]">
+                                  {entry.display_name || entry.username}
+                                </span>
                               </span>
                               <span className="shrink-0 font-mono text-xs text-[var(--fg-muted)]">
                                 @{entry.username}
@@ -580,57 +585,71 @@ export function ShareDialog({
                 )}
 
                 {selectedUsers.length > 0 ? (
-                  <ul className="space-y-2">
-                    {selectedUsers.map((entry) => (
-                      <li
-                        key={entry.id}
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-3 py-2"
-                      >
-                        <div className="min-w-0 flex-1">
-                          <p className="truncate text-sm font-medium text-[var(--fg)]">
-                            {entry.display_name || entry.username}
-                          </p>
-                          <p className="truncate font-mono text-xs text-[var(--fg-muted)]">
-                            @{entry.username}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <Select
-                            aria-label={`Izin khusus untuk ${entry.display_name || entry.username}`}
-                            value={entry.permission_override ?? "default"}
-                            onValueChange={(val) => updateUserOverride(entry.id, val)}
-                            options={OVERRIDE_OPTIONS}
-                            className="w-36"
-                          />
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            aria-label={`Hapus ${entry.display_name || entry.username}`}
-                            onClick={() => removeUser(entry.id)}
-                          >
-                            <X className="h-4 w-4" aria-hidden="true" />
-                          </Button>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-xs text-[var(--fg-muted)]">
+                      <span className="font-medium text-[var(--fg)]">People with access</span>
+                      <span className="tabular-nums">
+                        {selectedUsers.length}{" "}
+                        {selectedUsers.length === 1 ? "person" : "people"}
+                      </span>
+                    </div>
+                    <ul className="divide-y divide-[var(--border)] rounded-xl border border-[var(--border)] bg-[var(--surface)]">
+                      {selectedUsers.map((entry) => (
+                        <li
+                          key={entry.id}
+                          className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                            <Avatar
+                              displayName={entry.display_name}
+                              username={entry.username}
+                              size="sm"
+                            />
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-medium text-[var(--fg)]">
+                                {entry.display_name || entry.username}
+                              </p>
+                              <p className="truncate font-mono text-xs text-[var(--fg-muted)]">
+                                @{entry.username}
+                              </p>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <Select
+                              aria-label={`Role override for ${entry.display_name || entry.username}`}
+                              value={entry.permission_override ?? "default"}
+                              onValueChange={(val) => updateUserOverride(entry.id, val)}
+                              options={OVERRIDE_OPTIONS}
+                              className="w-32"
+                            />
+                            <Button
+                              variant="ghost"
+                              size="icon"
+                              aria-label={`Remove ${entry.display_name || entry.username}`}
+                              onClick={() => removeUser(entry.id)}
+                            >
+                              <X className="h-4 w-4" aria-hidden="true" />
+                            </Button>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
                 ) : (
                   <p className="text-xs text-[var(--fg-muted)]">
-                    Belum ada pengguna yang dipilih.
+                    No collaborators added yet. Search above to grant access.
                   </p>
                 )}
               </div>
             )}
 
             {mode === "token" && (
-              <div className="space-y-3 rounded-lg border border-[var(--border)] bg-[var(--bg)] p-3.5">
+              <div className="space-y-3 rounded-xl border border-[var(--border)] bg-[var(--bg)] p-3.5">
                 <div className="space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
-                    <Label htmlFor="share-passcode-input">
-                      Kode akses (opsional)
-                    </Label>
+                    <Label htmlFor="share-passcode-input">Passcode (optional)</Label>
                     {isEditing && editShare?.has_passcode && (
-                      <Badge variant="warning">Aktif</Badge>
+                      <Badge variant="warning">Active</Badge>
                     )}
                   </div>
                   {isEditing && editShare?.has_passcode && (
@@ -639,7 +658,7 @@ export function ShareDialog({
                         htmlFor="share-clear-passcode"
                         className="text-xs text-[var(--fg-muted)]"
                       >
-                        Hapus kode akses yang sedang aktif
+                        Remove existing passcode
                       </label>
                       <Switch
                         id="share-clear-passcode"
@@ -659,8 +678,8 @@ export function ShareDialog({
                     onChange={(e) => setPasscode(e.target.value)}
                     placeholder={
                       isEditing && editShare?.has_passcode
-                        ? "Kosongkan untuk mempertahankan kode lama"
-                        : "Tambahkan kode akses bila diperlukan"
+                        ? "Leave blank to keep existing passcode"
+                        : "Add an optional access passcode"
                     }
                     autoComplete="new-password"
                   />
@@ -669,14 +688,14 @@ export function ShareDialog({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
-                      <Label htmlFor="share-expiry-input">Kedaluwarsa</Label>
+                      <Label htmlFor="share-expiry-input">Expiration</Label>
                       {expiresAt && (
                         <button
                           type="button"
                           onClick={() => setExpiresAt("")}
                           className="text-xs font-medium text-[var(--accent)] hover:underline"
                         >
-                          Hapus
+                          Clear
                         </button>
                       )}
                     </div>
@@ -689,7 +708,7 @@ export function ShareDialog({
                   </div>
 
                   <div className="space-y-1.5">
-                    <Label htmlFor="share-max-downloads">Batas unduhan</Label>
+                    <Label htmlFor="share-max-downloads">Download limit</Label>
                     <Input
                       id="share-max-downloads"
                       type="number"
@@ -697,84 +716,49 @@ export function ShareDialog({
                       step={1}
                       value={maxDownloads}
                       onChange={(e) => setMaxDownloads(e.target.value)}
-                      placeholder="Tanpa batas"
+                      placeholder="Unlimited"
                     />
                   </div>
                 </div>
 
-                {allowsUpload && (() => {
-                  const hadUploadCap =
-                    editShare?.max_upload_bytes !== null &&
-                    editShare?.max_upload_bytes !== undefined;
-                  const hadFileCap =
-                    editShare?.max_file_size_bytes !== null &&
-                    editShare?.max_file_size_bytes !== undefined;
-                  const isUpgradingFromViewer = isEditing && editShare?.permission === "viewer";
-                  const uploadPlaceholder = !isEditing || isUpgradingFromViewer
-                    ? "Default server"
-                    : hadUploadCap
-                      ? "Kosongkan untuk tanpa batas"
-                      : "Tanpa batas";
-                  const filePlaceholder = !isEditing || isUpgradingFromViewer
-                    ? "Default server"
-                    : hadFileCap
-                      ? "Kosongkan untuk tanpa batas"
-                      : "Tanpa batas";
-
-                  return (
-                    <div className="space-y-1.5 pt-1">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div className="space-y-1.5">
-                          <Label htmlFor="share-max-upload-gb">Batas total unggahan (GB)</Label>
-                          <Input
-                            id="share-max-upload-gb"
-                            type="number"
-                            min={0}
-                            step="any"
-                            value={maxUploadGb}
-                            onChange={(e) => setMaxUploadGb(e.target.value)}
-                            placeholder={uploadPlaceholder}
-                          />
-                        </div>
-                        <div className="space-y-1.5">
-                          <Label htmlFor="share-max-file-gb">Batas per file (GB)</Label>
-                          <Input
-                            id="share-max-file-gb"
-                            type="number"
-                            min={0}
-                            step="any"
-                            value={maxFileSizeGb}
-                            onChange={(e) => setMaxFileSizeGb(e.target.value)}
-                            placeholder={filePlaceholder}
-                          />
-                        </div>
-                      </div>
-                      <p className="text-xs text-[var(--fg-muted)]">
-                        Kapasitas unggahan efektif selalu dibatasi sisa penyimpanan akun pemilik folder.
-                      </p>
-                      {isEditing && (hadUploadCap || hadFileCap) && (
-                        <p className="text-xs text-[var(--fg-muted)]">
-                          Mengosongkan batas yang sudah diatur akan menghapus batas tersebut (tanpa batas).
-                        </p>
-                      )}
-                      {isUpgradingFromViewer && (
-                        <p className="text-xs text-[var(--fg-muted)]">
-                          Jika dibiarkan kosong saat mengaktifkan izin unggah, server akan memakai batas bawaan.
-                        </p>
-                      )}
+                {allowsUpload && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div className="space-y-1.5">
+                      <Label htmlFor="share-max-upload-gb">Total upload cap (GB)</Label>
+                      <Input
+                        id="share-max-upload-gb"
+                        type="number"
+                        min={0}
+                        step="any"
+                        value={maxUploadGb}
+                        onChange={(e) => setMaxUploadGb(e.target.value)}
+                        placeholder="Server default"
+                      />
                     </div>
-                  );
-                })()}
+                    <div className="space-y-1.5">
+                      <Label htmlFor="share-max-file-gb">Max file size (GB)</Label>
+                      <Input
+                        id="share-max-file-gb"
+                        type="number"
+                        min={0}
+                        step="any"
+                        value={maxFileSizeGb}
+                        onChange={(e) => setMaxFileSizeGb(e.target.value)}
+                        placeholder="Server default"
+                      />
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
             <div className="space-y-1.5">
-              <Label htmlFor="share-label-input">Catatan / label (opsional)</Label>
+              <Label htmlFor="share-label-input">Note / label (optional)</Label>
               <Input
                 id="share-label-input"
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
-                placeholder="Mis. Draft untuk tim desain"
+                placeholder="e.g. Design review assets"
                 maxLength={120}
               />
             </div>
@@ -785,19 +769,19 @@ export function ShareDialog({
               </p>
             )}
 
-            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-1">
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2 pt-2 border-t border-[var(--border)]">
               <Button
                 variant="secondary"
                 onClick={() => onOpenChange(false)}
                 disabled={saveMutation.isPending}
               >
-                Batal
+                Cancel
               </Button>
               <Button type="submit" variant="primary" disabled={saveMutation.isPending}>
                 {saveMutation.isPending && (
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
                 )}
-                {isEditing ? "Simpan perubahan" : mode === "token" ? "Buat Tautan" : "Bagikan"}
+                {isEditing ? "Save Changes" : mode === "token" ? "Create Link" : "Share"}
               </Button>
             </div>
           </form>

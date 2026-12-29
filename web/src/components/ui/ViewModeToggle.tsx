@@ -13,7 +13,7 @@ export function ViewModeToggle({ value, onChange, className }: ViewModeTogglePro
   return (
     <div
       role="group"
-      aria-label="Mode tampilan"
+      aria-label="View mode"
       className={cn(
         "inline-flex rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] p-0.5",
         className,
@@ -22,7 +22,7 @@ export function ViewModeToggle({ value, onChange, className }: ViewModeTogglePro
       <button
         type="button"
         aria-pressed={value === "list"}
-        aria-label="Tampilan daftar"
+        aria-label="List view"
         onClick={() => onChange("list")}
         className={cn(
           "inline-flex min-h-[40px] min-w-[40px] sm:min-h-[30px] sm:min-w-[30px] items-center justify-center rounded-md transition-colors",
@@ -36,7 +36,7 @@ export function ViewModeToggle({ value, onChange, className }: ViewModeTogglePro
       <button
         type="button"
         aria-pressed={value === "grid"}
-        aria-label="Tampilan grid"
+        aria-label="Grid view"
         onClick={() => onChange("grid")}
         className={cn(
           "inline-flex min-h-[40px] min-w-[40px] sm:min-h-[30px] sm:min-w-[30px] items-center justify-center rounded-md transition-colors",

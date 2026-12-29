@@ -320,6 +320,89 @@ func migrate(sqlDB *sql.DB) error {
 		}
 	}
 
+	if version < 5 {
+		tx, err := sqlDB.Begin()
+		if err != nil {
+			return fmt.Errorf("begin schema v5 migration: %w", err)
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`
+			CREATE TABLE IF NOT EXISTS file_comments (
+				id TEXT PRIMARY KEY,
+				owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				target_rel_path TEXT NOT NULL,
+				author_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				body TEXT NOT NULL,
+				created_at TEXT NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_file_comments_target ON file_comments(owner_id, target_rel_path, created_at ASC);
+
+			CREATE TABLE IF NOT EXISTS workspace_invites (
+				id TEXT PRIMARY KEY,
+				inviter_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				email TEXT NOT NULL,
+				role TEXT NOT NULL CHECK(role IN ('admin','editor','viewer')),
+				note TEXT NOT NULL DEFAULT '',
+				token TEXT NOT NULL UNIQUE,
+				status TEXT NOT NULL CHECK(status IN ('pending','accepted','revoked')) DEFAULT 'pending',
+				created_at TEXT NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_workspace_invites_status ON workspace_invites(status, created_at DESC);
+
+			CREATE TABLE IF NOT EXISTS notifications (
+				id TEXT PRIMARY KEY,
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				actor_name TEXT NOT NULL,
+				kind TEXT NOT NULL CHECK(kind IN ('comment','share','upload','invite','system')),
+				message TEXT NOT NULL,
+				target_path TEXT NOT NULL DEFAULT '',
+				target_name TEXT NOT NULL DEFAULT '',
+				read_at TEXT,
+				created_at TEXT NOT NULL
+			);
+			CREATE INDEX IF NOT EXISTS idx_notifications_user_time ON notifications(user_id, created_at DESC);
+
+			CREATE TABLE IF NOT EXISTS photo_albums (
+				id TEXT PRIMARY KEY,
+				user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				name TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				UNIQUE(user_id, name COLLATE NOCASE)
+			);
+
+			CREATE TABLE IF NOT EXISTS photo_album_items (
+				album_id TEXT NOT NULL REFERENCES photo_albums(id) ON DELETE CASCADE,
+				rel_path TEXT NOT NULL,
+				added_at TEXT NOT NULL,
+				PRIMARY KEY (album_id, rel_path)
+			);
+
+			CREATE TABLE IF NOT EXISTS user_preferences (
+				user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+				workspace_name TEXT NOT NULL DEFAULT 'Satchel',
+				job_role TEXT NOT NULL DEFAULT '',
+				language TEXT NOT NULL DEFAULT 'English (US)',
+				timezone TEXT NOT NULL DEFAULT 'UTC',
+				auto_sync INTEGER NOT NULL DEFAULT 1,
+				show_file_extensions INTEGER NOT NULL DEFAULT 1,
+				show_suggested_files INTEGER NOT NULL DEFAULT 1,
+				notify_comments INTEGER NOT NULL DEFAULT 1,
+				notify_shares INTEGER NOT NULL DEFAULT 1,
+				notify_storage_alerts INTEGER NOT NULL DEFAULT 1,
+				updated_at TEXT NOT NULL
+			);
+		`); err != nil {
+			return fmt.Errorf("apply schema v5: %w", err)
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 5"); err != nil {
+			return fmt.Errorf("set user_version 5: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit schema v5 migration: %w", err)
+		}
+	}
+
 	return nil
 }
 

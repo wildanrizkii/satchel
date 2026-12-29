@@ -102,7 +102,7 @@ function ActiveSessionsSection() {
   const queryClient = useQueryClient();
   const sessionsQuery = useQuery({
     queryKey: ["auth", "sessions"],
-    queryFn: () => api.listSessions(),
+    queryFn: ({ signal }) => api.listSessions(signal),
   });
 
   const revokeMutation = useMutation({

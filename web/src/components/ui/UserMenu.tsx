@@ -21,9 +21,9 @@ import { Badge } from "./Badge";
 import styles from "./user-menu.module.css";
 
 const THEME_OPTIONS: Array<{ value: ThemePreference; label: string; icon: ReactNode }> = [
-  { value: "light", label: "Terang", icon: <Sun className="h-3.5 w-3.5" aria-hidden="true" /> },
-  { value: "dark", label: "Gelap", icon: <Moon className="h-3.5 w-3.5" aria-hidden="true" /> },
-  { value: "system", label: "Sistem", icon: <Monitor className="h-3.5 w-3.5" aria-hidden="true" /> },
+  { value: "light", label: "Light", icon: <Sun className="h-3.5 w-3.5" aria-hidden="true" /> },
+  { value: "dark", label: "Dark", icon: <Moon className="h-3.5 w-3.5" aria-hidden="true" /> },
+  { value: "system", label: "System", icon: <Monitor className="h-3.5 w-3.5" aria-hidden="true" /> },
 ];
 
 export interface UserMenuUser {
@@ -92,17 +92,17 @@ function SegmentedTheme({
     THEME_OPTIONS.findIndex((option) => option.value === value),
   );
   return (
-    <div className={styles.row} data-stop="group" data-label="Tema">
+    <div className={styles.row} data-stop="group" data-label="Theme">
       <span className={styles.icon} aria-hidden="true">
         <SunMoon className="h-4 w-4" aria-hidden="true" />
       </span>
       <span className={styles.rowLabel} aria-hidden="true">
-        Tema
+        Theme
       </span>
       <div
         className={styles.segments}
         role="group"
-        aria-label="Tema"
+        aria-label="Theme"
         style={{ "--index": index, "--count": THEME_OPTIONS.length } as CSSProperties}
       >
         <span className={styles.thumb} aria-hidden="true" />
@@ -456,7 +456,7 @@ export function UserMenu({
           className={styles.item}
           data-stop="item"
           data-tone="danger"
-          data-label="Keluar"
+          data-label="Sign out"
           onPointerMove={onItemPointerMove}
           onClick={() => {
             if (!isSigningOut) {
@@ -472,7 +472,7 @@ export function UserMenu({
               <LogOut className="h-4 w-4" aria-hidden="true" />
             )}
           </span>
-          <span className={styles.itemLabel}>{isSigningOut ? "Keluar..." : "Keluar"}</span>
+          <span className={styles.itemLabel}>{isSigningOut ? "Signing out..." : "Sign out"}</span>
         </button>
       </div>
     </>
@@ -516,7 +516,7 @@ export function UserMenu({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        aria-label={`Menu akun ${user.name}`}
+        aria-label={`Account menu for ${user.name}`}
         onClick={onTriggerClick}
         onKeyDown={onTriggerKeyDown}
       >

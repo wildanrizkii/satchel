@@ -4,10 +4,10 @@ import { ApiError, api } from "../../lib/api";
 import type { ThemeMode } from "../../lib/theme";
 import { sanitizeNextPath } from "../../lib/utils";
 import type { AuthSession } from "../../types";
+import { SatchelLogo } from "../ui/SatchelLogo";
 import { Button } from "../ui/Button";
 import { Input, Label } from "../ui/Input";
 import { PasswordInput } from "../ui/PasswordInput";
-import { SatchelLogo } from "../ui/SatchelLogo";
 import { InlineAlert } from "../ui/StateBlock";
 
 interface LoginViewProps {
@@ -29,7 +29,7 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
     event.preventDefault();
     const trimmedUser = username.trim();
     if (!trimmedUser || !password) {
-      setError("Masukkan username atau email dan kata sandi.");
+      setError("Enter your username or email and password.");
       return;
     }
 
@@ -41,14 +41,14 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
     } catch (err) {
       if (err instanceof ApiError) {
         if (err.status === 401) {
-          setError("Username/email atau kata sandi salah.");
+          setError("Invalid username/email or password.");
         } else if (err.status === 429) {
-          setError("Terlalu banyak percobaan masuk. Coba lagi beberapa saat.");
+          setError("Too many sign-in attempts. Please wait and try again.");
         } else {
           setError(err.message);
         }
       } else {
-        setError("Tidak dapat terhubung ke server.");
+        setError("Unable to connect to the server.");
       }
     } finally {
       setSubmitting(false);
@@ -61,8 +61,8 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
         <Button
           variant="ghost"
           size="icon"
-          aria-label={theme === "dark" ? "Ganti ke mode terang" : "Ganti ke mode gelap"}
-          title={theme === "dark" ? "Mode terang" : "Mode gelap"}
+          aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          title={theme === "dark" ? "Light mode" : "Dark mode"}
           onClick={onToggleTheme}
         >
           {theme === "dark" ? (
@@ -81,13 +81,13 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
               <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)]">
                 satchel
               </h1>
-              <p className="text-sm text-[var(--fg-muted)]">Masuk untuk mengakses file Anda.</p>
+              <p className="text-sm text-[var(--fg-muted)]">Sign in to access your workspace.</p>
             </div>
           </div>
 
           <form onSubmit={handleSubmit} className="space-y-4" noValidate>
             <div className="space-y-1.5">
-              <Label htmlFor="login-username">Username atau email</Label>
+              <Label htmlFor="login-username">Username or email</Label>
               <Input
                 id="login-username"
                 name="username"
@@ -103,13 +103,13 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
                 onChange={(e) => setUsername(e.target.value)}
                 disabled={submitting}
                 hasError={Boolean(error)}
-                placeholder="username atau nama@contoh.com"
+                placeholder="username or name@company.com"
                 className="text-base sm:text-sm"
               />
             </div>
 
             <div className="space-y-1.5">
-              <Label htmlFor="login-password">Kata sandi</Label>
+              <Label htmlFor="login-password">Password</Label>
               <PasswordInput
                 id="login-password"
                 name="password"
@@ -126,7 +126,7 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
             {error && <InlineAlert>{error}</InlineAlert>}
 
             <Button type="submit" variant="primary" size="lg" disabled={submitting} className="w-full">
-              {submitting ? "Memproses..." : "Masuk"}
+              {submitting ? "Signing in..." : "Sign In"}
             </Button>
           </form>
         </div>

@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { api } from "../../lib/api";
 import { cn } from "../../lib/utils";
 import type { FileEntry } from "../../types";
+import { Breadcrumb } from "../ui/Breadcrumb";
 import { Button } from "../ui/Button";
 import { Dialog, DialogContent } from "../ui/Dialog";
 import { Input, Label } from "../ui/Input";
@@ -12,19 +13,19 @@ import { Skeleton } from "../ui/Skeleton";
 
 function validateEntryName(raw: string): string | null {
   const name = raw.trim();
-  if (!name) return "Nama tidak boleh kosong.";
-  if (name === "." || name === "..") return "Nama tidak valid.";
+  if (!name) return "Name cannot be empty.";
+  if (name === "." || name === "..") return "Invalid name.";
   if (name.includes("/") || name.includes("\\")) {
-    return "Nama tidak boleh mengandung garis miring (/ atau \\).";
+    return "Name cannot contain slashes (/ or \\).";
   }
   return null;
 }
 
 function splitBreadcrumb(relPath: string): Array<{ label: string; path: string }> {
   const clean = relPath.replace(/^\/+|\/+$/g, "");
-  if (!clean) return [{ label: "Drive Saya", path: "" }];
+  if (!clean) return [{ label: "All Files", path: "" }];
   const parts = clean.split("/").filter(Boolean);
-  const crumbs: Array<{ label: string; path: string }> = [{ label: "Drive Saya", path: "" }];
+  const crumbs: Array<{ label: string; path: string }> = [{ label: "All Files", path: "" }];
   let acc = "";
   for (const part of parts) {
     acc = acc ? `${acc}/${part}` : part;
@@ -70,12 +71,12 @@ export function NewFolderDialog({
     mutationFn: (folderName: string) => api.mkdir(parentPath, folderName),
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["files"] });
-      toast.success("Folder berhasil dibuat.");
+      toast.success("Folder created.");
       onOpenChange(false);
       onCreated?.(res.path);
     },
     onError: (err) => {
-      setError(err instanceof Error ? err.message : "Gagal membuat folder.");
+      setError(err instanceof Error ? err.message : "Failed to create folder.");
     },
   });
 
@@ -94,14 +95,14 @@ export function NewFolderDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         size="sm"
-        title="Folder baru"
+        title="Create Folder"
         description={
-          parentPath ? `Akan dibuat di dalam "${parentPath}".` : "Akan dibuat di Drive Saya."
+          parentPath ? `Will be created inside "${parentPath}".` : "Will be created in All Files."
         }
       >
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">
-            <Label htmlFor="new-folder-name">Nama folder</Label>
+            <Label htmlFor="new-folder-name">Folder name</Label>
             <Input
               ref={inputRef}
               id="new-folder-name"
@@ -110,7 +111,7 @@ export function NewFolderDialog({
                 setName(e.target.value);
                 if (error) setError(null);
               }}
-              placeholder="Mis. Laporan 2026"
+              placeholder="e.g. Design System"
               hasError={Boolean(error)}
               disabled={mutation.isPending}
               autoComplete="off"
@@ -127,13 +128,13 @@ export function NewFolderDialog({
               onClick={() => onOpenChange(false)}
               disabled={mutation.isPending}
             >
-              Batal
+              Cancel
             </Button>
             <Button type="submit" variant="primary" disabled={mutation.isPending}>
               {mutation.isPending && (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               )}
-              Buat folder
+              Create Folder
             </Button>
           </div>
         </form>
@@ -181,12 +182,13 @@ export function RenameDialog({
     onSuccess: (res) => {
       void queryClient.invalidateQueries({ queryKey: ["files"] });
       void queryClient.invalidateQueries({ queryKey: ["shares"] });
-      toast.success("Nama berhasil diubah.");
+      void queryClient.invalidateQueries({ queryKey: ["photos"] });
+      toast.success("Renamed successfully.");
       onClose();
       onRenamed?.(res.path);
     },
     onError: (err) => {
-      setError(err instanceof Error ? err.message : "Gagal mengubah nama.");
+      setError(err instanceof Error ? err.message : "Failed to rename.");
     },
   });
 
@@ -211,11 +213,11 @@ export function RenameDialog({
     <Dialog open={Boolean(entry)} onOpenChange={(open) => !open && onClose()}>
       <DialogContent
         size="sm"
-        title={entry?.kind === "dir" ? "Ubah nama folder" : "Ubah nama file"}
+        title={entry?.kind === "dir" ? "Rename Folder" : "Rename File"}
       >
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="space-y-1.5">
-            <Label htmlFor="rename-entry-input">Nama baru</Label>
+            <Label htmlFor="rename-entry-input">New name</Label>
             <Input
               ref={inputRef}
               id="rename-entry-input"
@@ -236,13 +238,13 @@ export function RenameDialog({
           </div>
           <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
             <Button variant="secondary" onClick={onClose} disabled={mutation.isPending}>
-              Batal
+              Cancel
             </Button>
             <Button type="submit" variant="primary" disabled={mutation.isPending}>
               {mutation.isPending && (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               )}
-              Simpan
+              Save
             </Button>
           </div>
         </form>
@@ -263,7 +265,7 @@ export function FolderPickerPanel({
   isInvalidDescendant,
   isSameDirMove,
   error,
-  ariaLabel = "Lokasi tujuan",
+  ariaLabel = "Destination location",
   onCreateFolder,
 }: {
   crumbs: Array<{ label: string; path: string }>;
@@ -317,7 +319,7 @@ export function FolderPickerPanel({
       setFolderName("");
       onSelectPath(createdPath);
     } catch (err) {
-      setCreateError(err instanceof Error ? err.message : "Gagal membuat folder.");
+      setCreateError(err instanceof Error ? err.message : "Failed to create folder.");
     } finally {
       setIsCreating(false);
     }
@@ -329,42 +331,21 @@ export function FolderPickerPanel({
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--fg-muted)]">
             <MapPin className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            Lokasi tujuan
+            Destination
           </span>
           {sourceLabel && (
             <span className="truncate text-xs text-[var(--fg-muted)] max-w-full">
-              Asal: <span className="font-medium text-[var(--fg)]">{sourceLabel}</span>
+              From: <span className="font-medium text-[var(--fg)]">{sourceLabel}</span>
             </span>
           )}
         </div>
-        <nav aria-label={ariaLabel} className="flex flex-wrap items-center gap-0.5 text-xs">
-          {crumbs.map((crumb, idx) => {
-            const isLast = idx === crumbs.length - 1;
-            return (
-              <div key={crumb.path || "root"} className="flex items-center gap-0.5 min-w-0">
-                {idx > 0 && (
-                  <ChevronRight
-                    className="h-3.5 w-3.5 shrink-0 text-[var(--fg-muted)]"
-                    aria-hidden="true"
-                  />
-                )}
-                <button
-                  type="button"
-                  disabled={isLast}
-                  onClick={() => onSelectPath(crumb.path)}
-                  className={cn(
-                    "rounded px-1.5 py-1 truncate max-w-[160px] min-h-[32px] sm:min-h-[26px]",
-                    isLast
-                      ? "font-semibold text-[var(--fg)] cursor-default"
-                      : "text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)]",
-                  )}
-                >
-                  {crumb.label}
-                </button>
-              </div>
-            );
-          })}
-        </nav>
+        <Breadcrumb
+          ariaLabel={ariaLabel}
+          items={crumbs.map((crumb) => ({
+            label: crumb.label,
+            onClick: () => onSelectPath(crumb.path),
+          }))}
+        />
       </div>
 
       {onCreateFolder && (
@@ -375,7 +356,7 @@ export function FolderPickerPanel({
               className="rounded-lg border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-2.5 space-y-2"
             >
               <Label htmlFor="move-picker-new-folder" className="text-xs">
-                Folder baru di <span className="font-mono">{currentLocationPath}</span>
+                New folder in <span className="font-mono">{currentLocationPath}</span>
               </Label>
               <div className="flex flex-col sm:flex-row gap-2">
                 <Input
@@ -386,21 +367,18 @@ export function FolderPickerPanel({
                     setFolderName(e.target.value);
                     if (createError) setCreateError(null);
                   }}
-                  placeholder="Nama folder baru"
+                  placeholder="New folder name"
                   hasError={Boolean(createError)}
                   disabled={isCreating}
                   autoComplete="off"
                   className="flex-1 text-base sm:text-sm"
                 />
                 <div className="flex gap-1.5 shrink-0">
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="sm"
-                    disabled={isCreating}
-                  >
-                    {isCreating && <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
-                    Buat
+                  <Button type="submit" variant="primary" size="sm" disabled={isCreating}>
+                    {isCreating && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    )}
+                    Create
                   </Button>
                   <Button
                     type="button"
@@ -413,7 +391,7 @@ export function FolderPickerPanel({
                       setCreateError(null);
                     }}
                   >
-                    Batal
+                    Cancel
                   </Button>
                 </div>
               </div>
@@ -432,7 +410,7 @@ export function FolderPickerPanel({
               onClick={handleOpenCreate}
             >
               <FolderPlus className="h-3.5 w-3.5" aria-hidden="true" />
-              Folder baru di sini
+              New folder here
             </Button>
           )}
         </div>
@@ -447,11 +425,11 @@ export function FolderPickerPanel({
           </div>
         ) : isError ? (
           <div className="p-4 text-center text-sm text-[var(--danger-soft-fg)]">
-            Gagal memuat daftar folder.
+            Failed to load folder list.
           </div>
         ) : folders.length === 0 ? (
           <div className="flex h-[180px] items-center justify-center px-4 text-center text-sm text-[var(--fg-muted)]">
-            Tidak ada subfolder di lokasi ini.
+            No subfolders in this location.
           </div>
         ) : (
           <ul className="divide-y divide-[var(--border)]">
@@ -467,7 +445,7 @@ export function FolderPickerPanel({
                   >
                     <span className="flex min-w-0 items-center gap-2.5">
                       <Folder
-                        className="h-4 w-4 shrink-0 text-[var(--accent)]"
+                        className="h-4 w-4 shrink-0 text-[var(--fg-muted)]"
                         aria-hidden="true"
                       />
                       <span className="truncate">{folder.name}</span>
@@ -485,17 +463,18 @@ export function FolderPickerPanel({
       </div>
 
       <p className="truncate text-xs text-[var(--fg-muted)]">
-        Target dipilih: <span className="font-medium text-[var(--fg)]">{currentLocationPath}</span>
+        Selected target:{" "}
+        <span className="font-medium text-[var(--fg)]">{currentLocationPath}</span>
       </p>
 
       {isInvalidDescendant && (
         <p className="text-xs text-[var(--warning-soft-fg)]">
-          Tidak dapat memilih folder yang sama atau berada di dalam item sumber.
+          Cannot choose the same folder or a subfolder inside the source item.
         </p>
       )}
       {!isInvalidDescendant && isSameDirMove && (
         <p className="text-xs text-[var(--fg-muted)]">
-          Item sudah berada di folder ini. Pilih folder lain.
+          Item is already in this folder. Pick a different folder.
         </p>
       )}
       {error && (
@@ -565,11 +544,12 @@ export function MoveCopyDialog({
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ["files"] });
       void queryClient.invalidateQueries({ queryKey: ["shares"] });
+      void queryClient.invalidateQueries({ queryKey: ["photos"] });
       void queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
       toast.success(
         mode === "move"
-          ? `${entries.length} item berhasil dipindahkan.`
-          : `${entries.length} item berhasil disalin.`,
+          ? `${entries.length} ${entries.length === 1 ? "item" : "items"} moved.`
+          : `${entries.length} ${entries.length === 1 ? "item" : "items"} copied.`,
       );
       onClose();
       onDone?.();
@@ -579,26 +559,26 @@ export function MoveCopyDialog({
         err instanceof Error
           ? err.message
           : mode === "move"
-            ? "Gagal memindahkan item."
-            : "Gagal menyalin item.",
+            ? "Failed to move items."
+            : "Failed to copy items.",
       );
     },
   });
 
   const title =
     mode === "copy"
-      ? `Salin ${entries.length} item`
-      : `Pindahkan ${entries.length} item`;
+      ? `Make a copy (${entries.length} ${entries.length === 1 ? "item" : "items"})`
+      : `Move ${entries.length} ${entries.length === 1 ? "item" : "items"}`;
 
   const description =
     entries.length === 1
-      ? `Pilih folder tujuan untuk "${entries[0].name}".`
-      : `Pilih folder tujuan untuk ${entries.length} item terpilih.`;
+      ? `Select a destination folder for "${entries[0].name}".`
+      : `Select a destination folder for ${entries.length} selected items.`;
 
   const handleCreateFolderInPicker = async (name: string) => {
     const res = await api.mkdir(browsePath, name);
     await queryClient.invalidateQueries({ queryKey: ["files"] });
-    toast.success(`Folder "${name}" berhasil dibuat.`);
+    toast.success(`Folder "${name}" created.`);
     return res.path;
   };
 
@@ -610,10 +590,10 @@ export function MoveCopyDialog({
         return idx === -1 ? "" : e.rel_path.slice(0, idx);
       }),
     );
-    if (parents.size > 1) return "Beberapa lokasi";
+    if (parents.size > 1) return "Multiple locations";
     const only = [...parents][0];
-    if (!only) return "Drive Saya";
-    return `Drive Saya / ${only.split("/").join(" / ")}`;
+    if (!only) return "All Files";
+    return `All Files / ${only.split("/").join(" / ")}`;
   })();
 
   return (
@@ -637,7 +617,7 @@ export function MoveCopyDialog({
 
           <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
             <Button variant="secondary" onClick={onClose} disabled={mutation.isPending}>
-              Batal
+              Cancel
             </Button>
             <Button
               variant="primary"
@@ -647,7 +627,7 @@ export function MoveCopyDialog({
               {mutation.isPending && (
                 <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
               )}
-              {mode === "copy" ? "Salin ke sini" : "Pindahkan ke sini"}
+              {mode === "copy" ? "Copy here" : "Move here"}
             </Button>
           </div>
         </div>
@@ -673,31 +653,33 @@ export function DeleteToTrashDialog({
       void queryClient.invalidateQueries({ queryKey: ["files"] });
       void queryClient.invalidateQueries({ queryKey: ["trash"] });
       void queryClient.invalidateQueries({ queryKey: ["shares"] });
+      void queryClient.invalidateQueries({ queryKey: ["photos"] });
+      void queryClient.invalidateQueries({ queryKey: ["storage"] });
       void queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
       toast.success(
         entries.length === 1
-          ? `"${entries[0].name}" dipindahkan ke Sampah.`
-          : `${entries.length} item dipindahkan ke Sampah.`,
+          ? `"${entries[0].name}" moved to Trash.`
+          : `${entries.length} items moved to Trash.`,
       );
       onClose();
       onDeleted?.();
     },
     onError: (err) => {
-      toast.error(err instanceof Error ? err.message : "Gagal memindahkan ke Sampah.");
+      toast.error(err instanceof Error ? err.message : "Failed to move to Trash.");
     },
   });
 
   const isSingle = entries.length === 1;
   const description = isSingle
-    ? `"${entries[0].name}" akan dipindahkan ke Sampah. Anda masih dapat memulihkannya sebelum masa simpan berakhir.`
-    : `${entries.length} item terpilih akan dipindahkan ke Sampah. Anda masih dapat memulihkannya sebelum masa simpan berakhir.`;
+    ? `"${entries[0].name}" will be moved to Trash. You can restore it within the 30-day retention period.`
+    : `${entries.length} selected items will be moved to Trash. You can restore them within the 30-day retention period.`;
 
   return (
     <Dialog open={entries.length > 0} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent size="sm" title="Pindahkan ke Sampah?" description={description}>
+      <DialogContent size="sm" title="Move to Trash?" description={description}>
         <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
           <Button variant="secondary" onClick={onClose} disabled={mutation.isPending}>
-            Batal
+            Cancel
           </Button>
           <Button
             variant="danger"
@@ -707,7 +689,7 @@ export function DeleteToTrashDialog({
             {mutation.isPending && (
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             )}
-            Hapus ke Sampah
+            Move to Trash
           </Button>
         </div>
       </DialogContent>

@@ -63,7 +63,7 @@ export function DialogContent({
             </div>
             {!hideCloseButton && (
               <DialogPrimitive.Close
-                aria-label="Tutup"
+                aria-label="Close"
                 className="-mr-1.5 -mt-1.5 inline-flex min-h-[44px] min-w-[44px] sm:min-h-[34px] sm:min-w-[34px] items-center justify-center rounded-lg text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)] transition-colors"
               >
                 <X className="h-4 w-4" aria-hidden="true" />

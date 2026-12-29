@@ -34,7 +34,7 @@ export const PasswordInput = forwardRef<HTMLInputElement, PasswordInputProps>(
         />
         <button
           type="button"
-          aria-label={visible ? "Sembunyikan kata sandi" : "Tampilkan kata sandi"}
+          aria-label={visible ? "Hide password" : "Show password"}
           aria-pressed={visible}
           onClick={handleToggle}
           disabled={disabled}

@@ -24,7 +24,7 @@ export function Select({
   value,
   onValueChange,
   options,
-  placeholder = "Pilih...",
+  placeholder = "Select...",
   id,
   disabled,
   className,
@@ -36,7 +36,7 @@ export function Select({
         id={id}
         aria-label={ariaLabel}
         className={cn(
-          "inline-flex w-full min-h-[44px] sm:min-h-[36px] items-center justify-between gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-sm text-[var(--fg)] transition-colors hover:bg-[var(--surface-elevated)] disabled:opacity-50",
+          "flex w-full min-h-[44px] sm:min-h-[36px] items-center justify-between gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface)] px-3 text-sm text-[var(--fg)] transition-colors hover:bg-[var(--surface-elevated)] disabled:opacity-50",
           className,
         )}
       >

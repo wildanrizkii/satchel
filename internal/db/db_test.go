@@ -70,8 +70,8 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 	if err := database.QueryRow("PRAGMA user_version").Scan(&userVersion); err != nil {
 		t.Fatalf("PRAGMA user_version query failed: %v", err)
 	}
-	if userVersion != 4 {
-		t.Errorf("user_version = %d, want 4", userVersion)
+	if userVersion != 5 {
+		t.Errorf("user_version = %d, want 5", userVersion)
 	}
 
 	wantTables := map[string][]string{
@@ -117,6 +117,26 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 		"recent_files": {
 			"user_id", "rel_path", "kind", "last_opened_at",
 		},
+		"file_comments": {
+			"id", "owner_id", "target_rel_path", "author_user_id", "body", "created_at",
+		},
+		"workspace_invites": {
+			"id", "inviter_user_id", "email", "role", "note", "token", "status", "created_at",
+		},
+		"notifications": {
+			"id", "user_id", "actor_name", "kind", "message", "target_path", "target_name", "read_at", "created_at",
+		},
+		"photo_albums": {
+			"id", "user_id", "name", "created_at",
+		},
+		"photo_album_items": {
+			"album_id", "rel_path", "added_at",
+		},
+		"user_preferences": {
+			"user_id", "workspace_name", "job_role", "language", "timezone",
+			"auto_sync", "show_file_extensions", "show_suggested_files",
+			"notify_comments", "notify_shares", "notify_storage_alerts", "updated_at",
+		},
 	}
 
 	for table, wantCols := range wantTables {
@@ -157,6 +177,9 @@ func TestDBOpenCreatesSchemaAndWAL(t *testing.T) {
 		"idx_audit_logs_time",
 		"idx_users_email_unique",
 		"idx_recent_files_user_time",
+		"idx_file_comments_target",
+		"idx_workspace_invites_status",
+		"idx_notifications_user_time",
 	}
 	idxRows, err := database.Query(`SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'`)
 	if err != nil {
@@ -240,8 +263,8 @@ func TestDBOpenIdempotent(t *testing.T) {
 	if err := second.QueryRow("PRAGMA user_version").Scan(&userVersion); err != nil {
 		t.Fatalf("PRAGMA user_version query failed: %v", err)
 	}
-	if userVersion != 4 {
-		t.Errorf("user_version = %d, want 4", userVersion)
+	if userVersion != 5 {
+		t.Errorf("user_version = %d, want 5", userVersion)
 	}
 
 	var username string
@@ -363,8 +386,8 @@ func TestDBMigrateV1ToV2(t *testing.T) {
 	if err := migrated.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("user_version = %d, want 4", version)
+	if version != 5 {
+		t.Fatalf("user_version = %d, want 5", version)
 	}
 
 	var defaultQuota string

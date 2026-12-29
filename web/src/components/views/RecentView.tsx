@@ -16,7 +16,7 @@ export function RecentView({ onNavigatePath }: { onNavigatePath: (path: string) 
 
   const query = useQuery({
     queryKey: ["files", "recent"],
-    queryFn: () => api.listRecent(),
+    queryFn: ({ signal }) => api.listRecent(signal),
   });
 
   const entries = query.data?.entries ?? [];

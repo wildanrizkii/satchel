@@ -41,7 +41,7 @@ export interface ErrorStateProps {
 export function ErrorState({
   message,
   onRetry,
-  retryLabel = "Coba lagi",
+  retryLabel = "Try again",
   className,
 }: ErrorStateProps) {
   return (

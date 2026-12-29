@@ -334,22 +334,31 @@ export function TreeTable<T>({
   const someOn = !allOn && index.all.some((id) => selected.has(id));
   function toggleAll() {
     setSelectedList(allOn ? [] : [...normalize(new Set(index.all))]);
-    setLive(allOn ? "Pilihan dibersihkan" : "Semua baris dipilih");
+    setLive(allOn ? "Selection cleared" : "All rows selected");
   }
+
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   function fetchChildren(row: TreeTableRow<T>) {
     if (!loadChildren || status[row.id] === "loading") return;
     setStatus((current) => ({ ...current, [row.id]: "loading" }));
-    setLive("Memuat");
+    setLive("Loading");
     loadChildren(row).then(
       (kids) => {
+        if (!mountedRef.current) return;
         setLoaded((current) => ({ ...current, [row.id]: kids }));
         setStatus((current) => {
           const next = { ...current };
           delete next[row.id];
           return next;
         });
-        setLive(`${kids.length} item dimuat`);
+        setLive(`${kids.length} items loaded`);
         if (selectedRef.current.has(row.id) && kids.length > 0) {
           const add = (list: TreeTableRow<T>[]): string[] =>
             list.flatMap((kid) => [kid.id, ...(kid.children ? add(kid.children) : [])]);
@@ -357,8 +366,9 @@ export function TreeTable<T>({
         }
       },
       () => {
+        if (!mountedRef.current) return;
         setStatus((current) => ({ ...current, [row.id]: "error" }));
-        setLive("Gagal memuat item");
+        setLive("Failed to load items");
       },
     );
   }
@@ -399,7 +409,7 @@ export function TreeTable<T>({
   const everyOpen = expandable.length > 0 && expandable.every((id) => expanded.has(id));
   function toggleEverything() {
     setExpandedList(everyOpen ? [] : [...new Set([...expandedList, ...expandable])]);
-    setLive(everyOpen ? "Semua folder ditutup" : "Semua folder dibuka");
+    setLive(everyOpen ? "All folders collapsed" : "All folders expanded");
   }
 
   function cycleSort(column: TreeTableColumn<T>) {
@@ -412,8 +422,8 @@ export function TreeTable<T>({
     setSort(next);
     setLive(
       next
-        ? `Diurutkan menurut ${column.header.toLowerCase()}, ${next.direction === "ascending" ? "menaik" : "menurun"}`
-        : "Urutan dibersihkan",
+        ? `Sorted by ${column.header.toLowerCase()}, ${next.direction}`
+        : "Sort cleared",
     );
   }
 
@@ -561,7 +571,7 @@ export function TreeTable<T>({
             {selectable && (
               <div role="columnheader" className={styles.checkCell}>
                 <Checkbox
-                  aria-label={allOn ? "Hapus pilihan semua baris" : "Pilih semua baris"}
+                  aria-label={allOn ? "Clear row selection" : "Select all rows"}
                   tabIndex={-1}
                   checked={allOn ? true : someOn ? "indeterminate" : false}
                   onCheckedChange={toggleAll}
@@ -587,8 +597,8 @@ export function TreeTable<T>({
                       type="button"
                       className={styles.expandAll}
                       onClick={toggleEverything}
-                      aria-label={everyOpen ? "Tutup semua folder" : "Buka semua folder"}
-                      title={everyOpen ? "Tutup semua folder" : "Buka semua folder"}
+                      aria-label={everyOpen ? "Collapse all folders" : "Expand all folders"}
+                      title={everyOpen ? "Collapse all folders" : "Expand all folders"}
                     >
                       {everyOpen ? (
                         <ChevronsDownUp className="h-4 w-4" aria-hidden="true" />
@@ -623,7 +633,7 @@ export function TreeTable<T>({
 
           {rowLines.length === 0 && (
             <div role="row" className={styles.empty}>
-              <div role="gridcell">{emptyState ?? "Tidak ada data"}</div>
+              <div role="gridcell">{emptyState ?? "No data"}</div>
             </div>
           )}
 
@@ -652,11 +662,11 @@ export function TreeTable<T>({
                     {line.kind === "loading" ? (
                       <span className={styles.pending}>
                         <Loader2 className={cx("h-4 w-4", styles.spin)} aria-hidden="true" />
-                        Memuat...
+                        Loading...
                       </span>
                     ) : (
                       <span className={styles.pending} data-tone="danger">
-                        Gagal memuat
+                        Failed to load
                         <Button
                           type="button"
                           variant="ghost"
@@ -665,7 +675,7 @@ export function TreeTable<T>({
                           onClick={() => parent && fetchChildren(parent.row as TreeTableRow<T>)}
                         >
                           <RotateCw className="h-3.5 w-3.5" aria-hidden="true" />
-                          Coba lagi
+                          Retry
                         </Button>
                       </span>
                     )}
@@ -726,8 +736,8 @@ export function TreeTable<T>({
                     <Checkbox
                       aria-label={
                         rowLabel
-                          ? `Pilih ${rowLabel(row.data)}`
-                          : `Pilih baris ${line.position} dari ${line.size}`
+                          ? `Select ${rowLabel(row.data)}`
+                          : `Select row ${line.position} of ${line.size}`
                       }
                       tabIndex={-1}
                       checked={checked}

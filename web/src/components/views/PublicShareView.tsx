@@ -48,6 +48,7 @@ import { SHARE_PERMISSION_LABELS } from "../features/ShareDialog";
 import { UploadTray } from "../features/UploadTray";
 import { ActionMenu, type ActionMenuItem } from "../ui/ActionMenu";
 import { Badge } from "../ui/Badge";
+import { Breadcrumb } from "../ui/Breadcrumb";
 import { Button } from "../ui/Button";
 import { Dialog, DialogContent } from "../ui/Dialog";
 import { Input, Label } from "../ui/Input";
@@ -1247,7 +1248,7 @@ function FolderShareBrowser({
 
   const listQuery = useQuery({
     queryKey: ["share-files", share.token, "list", currentPath, sortField, sortDir],
-    queryFn: () => api.listShareFiles(share.token, currentPath, sortField, sortDir),
+    queryFn: ({ signal }) => api.listShareFiles(share.token, currentPath, sortField, sortDir, signal),
     retry: false,
   });
 
@@ -1258,6 +1259,11 @@ function FolderShareBrowser({
   }, [listQuery.error, onAuthLost]);
 
   const shareEntryMapRef = useRef<Map<string, FileEntry>>(new Map());
+  const shareViewVersionRef = useRef(0);
+  useEffect(() => {
+    shareViewVersionRef.current += 1;
+    shareEntryMapRef.current.clear();
+  }, [share.token, currentPath]);
   const entries = useMemo<FileEntry[]>(() => listQuery.data?.entries ?? [], [listQuery.data?.entries]);
 
   useEffect(() => {
@@ -1291,12 +1297,16 @@ function FolderShareBrowser({
 
   const loadShareChildren = useCallback(
     async (row: TreeTableRow<FileEntry>): Promise<TreeTableRow<FileEntry>[]> => {
+      const version = shareViewVersionRef.current;
       const res = await queryClient.fetchQuery({
         queryKey: ["share-files", share.token, "list", row.data.rel_path, sortField, sortDir],
-        queryFn: () => api.listShareFiles(share.token, row.data.rel_path, sortField, sortDir),
+        queryFn: ({ signal }) =>
+          api.listShareFiles(share.token, row.data.rel_path, sortField, sortDir, signal),
       });
-      for (const child of res.entries) {
-        shareEntryMapRef.current.set(child.rel_path, child);
+      if (version === shareViewVersionRef.current) {
+        for (const child of res.entries) {
+          shareEntryMapRef.current.set(child.rel_path, child);
+        }
       }
       return res.entries.map((child) => ({
         id: child.rel_path,
@@ -1487,40 +1497,13 @@ function FolderShareBrowser({
         </div>
 
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-          <nav
-            aria-label="Navigasi folder dibagikan"
-            className="flex flex-wrap items-center gap-1 min-w-0"
-          >
-            {crumbs.map((crumb, idx) => {
-              const isLast = idx === crumbs.length - 1;
-              return (
-                <div key={crumb.path || "share-root"} className="flex items-center gap-1 min-w-0">
-                  {idx > 0 && (
-                    <ChevronRight
-                      className="h-4 w-4 shrink-0 text-[var(--fg-muted)]"
-                      aria-hidden="true"
-                    />
-                  )}
-                  {isLast ? (
-                    <h1
-                      aria-current="page"
-                      className="truncate text-xl font-semibold tracking-[-0.02em] text-[var(--fg)] max-w-[260px] sm:max-w-[360px]"
-                    >
-                      {crumb.label}
-                    </h1>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setCurrentPath(crumb.path)}
-                      className="min-h-[44px] sm:min-h-[34px] rounded-lg px-2 text-sm sm:text-base font-medium text-[var(--fg-muted)] hover:bg-[var(--surface-elevated)] hover:text-[var(--fg)] transition-colors truncate max-w-[200px]"
-                    >
-                      {crumb.label}
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </nav>
+          <Breadcrumb
+            ariaLabel="Shared folder navigation"
+            items={crumbs.map((crumb) => ({
+              label: crumb.label,
+              onClick: () => setCurrentPath(crumb.path),
+            }))}
+          />
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {isEditor ? (

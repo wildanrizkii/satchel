@@ -102,6 +102,7 @@ func NewHandler(d Deps) http.Handler {
 	s.registerAuthRoutes(mux)
 	s.registerFileRoutes(mux)
 	s.registerFeatureRoutes(mux)
+	s.registerWorkspaceRoutes(mux)
 	s.registerShareRoutes(mux)
 	s.registerAdminRoutes(mux)
 	mux.HandleFunc("/", s.handleFallback)

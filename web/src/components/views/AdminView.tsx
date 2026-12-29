@@ -14,7 +14,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { toast } from "sonner";
 import { api } from "../../lib/api";
 import { formatBytes, formatDateTime } from "../../lib/format";
@@ -30,6 +30,7 @@ import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Dialog, DialogContent } from "../ui/Dialog";
 import { Input, Label } from "../ui/Input";
+import { PageHeader } from "../ui/PageHeader";
 import { Select, type SelectOption } from "../ui/Select";
 import {
   AdminAuditSkeleton,
@@ -38,6 +39,7 @@ import {
 } from "../ui/Skeleton";
 import { ErrorState } from "../ui/StateBlock";
 import { Switch } from "../ui/Switch";
+import { AnimatedTabs, type TabItem } from "../ui/Tabs";
 
 type AdminTab = "users" | "settings" | "audit";
 type UserQuotaMode = "default" | "unlimited" | "readonly" | "custom";
@@ -45,6 +47,8 @@ type DefaultQuotaMode = "unlimited" | "readonly" | "custom";
 
 const BYTES_PER_GB = 1024 * 1024 * 1024;
 const AUDIT_PAGE_SIZE = 25;
+const USERS_GRID_COLS = "lg:grid-cols-[minmax(0,1.4fr)_110px_minmax(0,1.2fr)_100px_132px]";
+const AUDIT_GRID_COLS = "lg:grid-cols-[150px_190px_88px_128px_minmax(220px,1fr)]";
 
 const ROLE_OPTIONS: SelectOption[] = [
   { value: "user", label: "Pengguna" },
@@ -226,7 +230,7 @@ function CreateUserDialog({
       <DialogContent
         size="md"
         title="Tambah pengguna"
-        description="Buat akun baru untuk mengakses penyimpanan satchel."
+        description="Create a new user account for Satchel workspace access."
       >
         <form onSubmit={handleSubmit} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -544,12 +548,12 @@ function UsersTab({ currentUserId }: { currentUserId: string }) {
 
   const usersQuery = useQuery({
     queryKey: ["admin", "users"],
-    queryFn: () => api.adminListUsers(),
+    queryFn: ({ signal }) => api.adminListUsers(signal),
   });
 
   const settingsQuery = useQuery({
     queryKey: ["admin", "settings"],
-    queryFn: () => api.adminGetSettings(),
+    queryFn: ({ signal }) => api.adminGetSettings(signal),
   });
 
   const refreshUsers = () => {
@@ -604,89 +608,101 @@ function UsersTab({ currentUserId }: { currentUserId: string }) {
         />
       ) : (
         <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-          <div className="hidden lg:grid grid-cols-[minmax(0,1.4fr)_100px_minmax(0,1.2fr)_110px_auto] items-center gap-4 border-b border-[var(--border)] bg-[var(--surface-elevated)] px-4 py-2.5 text-xs font-medium text-[var(--fg-muted)]">
-            <span>Pengguna</span>
-            <span>Peran</span>
-            <span>Terpakai / Kuota</span>
-            <span>Status</span>
-            <span className="text-right">Aksi</span>
+          <div className="overflow-x-auto">
+            <div className="lg:min-w-[700px]">
+              <div
+                className={cn(
+                  "hidden lg:grid items-center gap-4 border-b border-[var(--border)] bg-[var(--surface-elevated)] px-4 py-2.5 text-xs font-medium text-[var(--fg-muted)]",
+                  USERS_GRID_COLS,
+                )}
+              >
+                <span>Pengguna</span>
+                <span>Peran</span>
+                <span>Terpakai / Kuota</span>
+                <span>Status</span>
+                <span className="text-right">Aksi</span>
+              </div>
+
+              <ul className="divide-y divide-[var(--border)]">
+                {users.map((user) => {
+                  const isSelf = user.id === currentUserId;
+                  return (
+                    <li
+                      key={user.id}
+                      className={cn(
+                        "flex flex-col lg:grid lg:items-center gap-3 lg:gap-4 px-4 py-3.5",
+                        USERS_GRID_COLS,
+                      )}
+                    >
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <p className="truncate text-sm font-medium text-[var(--fg)]">
+                            {user.display_name}
+                          </p>
+                          {isSelf && <Badge variant="neutral">Anda</Badge>}
+                        </div>
+                        <p className="truncate font-mono text-xs text-[var(--fg-muted)]">
+                          @{user.username}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 lg:block min-w-0">
+                        <Badge variant={user.role === "admin" ? "accent" : "neutral"}>
+                          {user.role === "admin" ? "Admin" : "Pengguna"}
+                        </Badge>
+                        <Badge
+                          variant={user.disabled ? "danger" : "success"}
+                          className="lg:hidden"
+                        >
+                          {user.disabled ? "Nonaktif" : "Aktif"}
+                        </Badge>
+                      </div>
+
+                      <div className="min-w-0 text-xs sm:text-sm tabular-nums text-[var(--fg)]">
+                        <span>{formatBytes(user.used_bytes)}</span>
+                        <span className="text-[var(--fg-muted)]">
+                          {" "}
+                          / {formatQuotaLabel(user.quota_bytes, defaultQuota)}
+                        </span>
+                      </div>
+
+                      <div className="hidden lg:block min-w-0">
+                        <Badge variant={user.disabled ? "danger" : "success"}>
+                          {user.disabled ? "Nonaktif" : "Aktif"}
+                        </Badge>
+                      </div>
+
+                      <div className="flex items-center justify-end gap-1.5 min-w-0">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          onClick={() => setEditingUser(user)}
+                        >
+                          <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                          Ubah
+                        </Button>
+                        <Button
+                          variant="ghost"
+                          size="icon"
+                          disabled={isSelf}
+                          aria-label={`Hapus pengguna ${user.username}`}
+                          title={
+                            isSelf
+                              ? "Tidak dapat menghapus akun sendiri"
+                              : `Hapus ${user.username}`
+                          }
+                          className="text-[var(--danger-soft-fg)] hover:bg-[var(--danger-soft)] disabled:text-[var(--fg-muted)]"
+                          onClick={() => setDeletingUser(user)}
+                        >
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                        </Button>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           </div>
-
-          <ul className="divide-y divide-[var(--border)]">
-            {users.map((user) => {
-              const isSelf = user.id === currentUserId;
-              return (
-                <li
-                  key={user.id}
-                  className="flex flex-col lg:grid lg:grid-cols-[minmax(0,1.4fr)_100px_minmax(0,1.2fr)_110px_auto] lg:items-center gap-3 lg:gap-4 px-4 py-3.5"
-                >
-                  <div className="min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <p className="truncate text-sm font-medium text-[var(--fg)]">
-                        {user.display_name}
-                      </p>
-                      {isSelf && <Badge variant="neutral">Anda</Badge>}
-                    </div>
-                    <p className="truncate font-mono text-xs text-[var(--fg-muted)]">
-                      @{user.username}
-                    </p>
-                  </div>
-
-                  <div className="flex flex-wrap items-center gap-2 lg:block">
-                    <Badge variant={user.role === "admin" ? "accent" : "neutral"}>
-                      {user.role === "admin" ? "Admin" : "Pengguna"}
-                    </Badge>
-                    <Badge
-                      variant={user.disabled ? "danger" : "success"}
-                      className="lg:hidden"
-                    >
-                      {user.disabled ? "Nonaktif" : "Aktif"}
-                    </Badge>
-                  </div>
-
-                  <div className="min-w-0 text-xs sm:text-sm tabular-nums text-[var(--fg)]">
-                    <span>{formatBytes(user.used_bytes)}</span>
-                    <span className="text-[var(--fg-muted)]">
-                      {" "}
-                      / {formatQuotaLabel(user.quota_bytes, defaultQuota)}
-                    </span>
-                  </div>
-
-                  <div className="hidden lg:block">
-                    <Badge variant={user.disabled ? "danger" : "success"}>
-                      {user.disabled ? "Nonaktif" : "Aktif"}
-                    </Badge>
-                  </div>
-
-                  <div className="flex items-center justify-end gap-1.5 shrink-0">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      onClick={() => setEditingUser(user)}
-                    >
-                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                      Ubah
-                    </Button>
-                    <Button
-                      variant="ghost"
-                      size="icon"
-                      disabled={isSelf}
-                      aria-label={`Hapus pengguna ${user.username}`}
-                      title={
-                        isSelf
-                          ? "Tidak dapat menghapus akun sendiri"
-                          : `Hapus ${user.username}`
-                      }
-                      className="text-[var(--danger-soft-fg)] hover:bg-[var(--danger-soft)] disabled:text-[var(--fg-muted)]"
-                      onClick={() => setDeletingUser(user)}
-                    >
-                      <Trash2 className="h-4 w-4" aria-hidden="true" />
-                    </Button>
-                  </div>
-                </li>
-              );
-            })}
-          </ul>
         </div>
       )}
 
@@ -776,23 +792,24 @@ function StorageSettingsTab() {
   const [quotaGb, setQuotaGb] = useState("");
   const [registrationDisabled, setRegistrationDisabled] = useState(true);
   const [formError, setFormError] = useState<string | null>(null);
+  const [isDirty, setIsDirty] = useState(false);
   const [recalcResults, setRecalcResults] = useState<RecalculateResult[] | null>(null);
 
   const settingsQuery = useQuery({
     queryKey: ["admin", "settings"],
-    queryFn: () => api.adminGetSettings(),
+    queryFn: ({ signal }) => api.adminGetSettings(signal),
   });
 
   useEffect(() => {
     const s = settingsQuery.data;
-    if (!s) return;
+    if (!s || isDirty) return;
     setTrashDays(String(s.trash_retention_days));
     const q = quotaToDefaultMode(s.default_quota_bytes);
     setQuotaMode(q.mode);
     setQuotaGb(q.gb);
     setRegistrationDisabled(s.registration_disabled);
     setFormError(null);
-  }, [settingsQuery.data]);
+  }, [settingsQuery.data, isDirty]);
 
   const recalcMutation = useMutation({
     mutationFn: () => api.adminRecalculateStorage(),
@@ -811,6 +828,13 @@ function StorageSettingsTab() {
   const saveMutation = useMutation({
     mutationFn: (payload: AdminSettings) => api.adminUpdateSettings(payload),
     onSuccess: (updated) => {
+      setIsDirty(false);
+      setTrashDays(String(updated.trash_retention_days));
+      const q = quotaToDefaultMode(updated.default_quota_bytes);
+      setQuotaMode(q.mode);
+      setQuotaGb(q.gb);
+      setRegistrationDisabled(updated.registration_disabled);
+      setFormError(null);
       queryClient.setQueryData(["admin", "settings"], updated);
       void queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
       void queryClient.invalidateQueries({ queryKey: ["admin", "audit"] });
@@ -922,7 +946,10 @@ function StorageSettingsTab() {
                 step={1}
                 inputMode="numeric"
                 value={trashDays}
-                onChange={(e) => setTrashDays(e.target.value)}
+                onChange={(e) => {
+                  setIsDirty(true);
+                  setTrashDays(e.target.value);
+                }}
                 disabled={saveMutation.isPending}
                 className="max-w-[180px]"
               />
@@ -937,7 +964,10 @@ function StorageSettingsTab() {
                 <Select
                   id="settings-default-quota-mode"
                   value={quotaMode}
-                  onValueChange={(v) => setQuotaMode(v as DefaultQuotaMode)}
+                  onValueChange={(v) => {
+                    setIsDirty(true);
+                    setQuotaMode(v as DefaultQuotaMode);
+                  }}
                   options={DEFAULT_QUOTA_MODE_OPTIONS}
                   disabled={saveMutation.isPending}
                 />
@@ -952,7 +982,10 @@ function StorageSettingsTab() {
                     step="any"
                     inputMode="decimal"
                     value={quotaGb}
-                    onChange={(e) => setQuotaGb(e.target.value)}
+                    onChange={(e) => {
+                      setIsDirty(true);
+                      setQuotaGb(e.target.value);
+                    }}
                     placeholder="Mis. 20"
                     disabled={saveMutation.isPending}
                   />
@@ -975,7 +1008,10 @@ function StorageSettingsTab() {
               <Switch
                 id="settings-registration-disabled"
                 checked={registrationDisabled}
-                onCheckedChange={setRegistrationDisabled}
+                onCheckedChange={(checked) => {
+                  setIsDirty(true);
+                  setRegistrationDisabled(checked);
+                }}
                 disabled={saveMutation.isPending}
               />
             </label>
@@ -1010,14 +1046,17 @@ function AuditLogTab() {
 
   const auditQuery = useQuery({
     queryKey: ["admin", "audit", actionFilter, statusFilter, appliedQuery, page],
-    queryFn: () =>
-      api.adminListAudit({
-        action: actionFilter === "all" ? undefined : actionFilter,
-        status: statusFilter === "all" ? undefined : statusFilter,
-        q: appliedQuery || undefined,
-        page,
-        limit: AUDIT_PAGE_SIZE,
-      }),
+    queryFn: ({ signal }) =>
+      api.adminListAudit(
+        {
+          action: actionFilter === "all" ? undefined : actionFilter,
+          status: statusFilter === "all" ? undefined : statusFilter,
+          q: appliedQuery || undefined,
+          page,
+          limit: AUDIT_PAGE_SIZE,
+        },
+        signal,
+      ),
   });
 
   const hasFilters = actionFilter !== "all" || statusFilter !== "all" || appliedQuery !== "";
@@ -1046,19 +1085,19 @@ function AuditLogTab() {
     <div className="space-y-4">
       <form
         onSubmit={handleSearchSubmit}
-        className="flex flex-col md:flex-row md:items-end gap-2.5 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5"
+        className="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_13rem_10rem_auto] md:items-end gap-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3.5"
       >
-        <div className="flex-1 min-w-0 space-y-1">
-          <Label htmlFor="audit-search-input" className="text-xs text-[var(--fg-muted)]">
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <Label htmlFor="audit-search-input" className="text-xs leading-4 text-[var(--fg-muted)]">
             Cari path, detail, atau IP
           </Label>
-          <div className="relative flex items-center gap-2">
+          <div className="relative flex items-center">
             <Input
               id="audit-search-input"
               value={searchInput}
               onChange={(e) => setSearchInput(e.target.value)}
               placeholder="Mis. auth.login atau 192.168"
-              className="pl-9"
+              className="h-[44px] sm:h-[36px] pl-9"
             />
             <Search
               className="pointer-events-none absolute left-3 h-4 w-4 text-[var(--fg-muted)]"
@@ -1067,8 +1106,8 @@ function AuditLogTab() {
           </div>
         </div>
 
-        <div className="w-full md:w-52 space-y-1">
-          <Label htmlFor="audit-action-filter" className="text-xs text-[var(--fg-muted)]">
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <Label htmlFor="audit-action-filter" className="text-xs leading-4 text-[var(--fg-muted)]">
             Aksi
           </Label>
           <Select
@@ -1079,11 +1118,12 @@ function AuditLogTab() {
               setPage(1);
             }}
             options={AUDIT_ACTION_OPTIONS}
+            className="h-[44px] sm:h-[36px]"
           />
         </div>
 
-        <div className="w-full md:w-40 space-y-1">
-          <Label htmlFor="audit-status-filter" className="text-xs text-[var(--fg-muted)]">
+        <div className="flex min-w-0 flex-col gap-1.5">
+          <Label htmlFor="audit-status-filter" className="text-xs leading-4 text-[var(--fg-muted)]">
             Status
           </Label>
           <Select
@@ -1094,15 +1134,22 @@ function AuditLogTab() {
               setPage(1);
             }}
             options={AUDIT_STATUS_OPTIONS}
+            className="h-[44px] sm:h-[36px]"
           />
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          <Button type="submit" variant="secondary">
+          <Button type="submit" variant="secondary" className="h-[44px] sm:h-[36px]">
             Terapkan
           </Button>
           {hasFilters && (
-            <Button variant="ghost" size="icon" aria-label="Reset filter" onClick={resetFilters}>
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-[44px] w-[44px] sm:h-[36px] sm:w-[36px]"
+              aria-label="Reset filter"
+              onClick={resetFilters}
+            >
               <X className="h-4 w-4" aria-hidden="true" />
             </Button>
           )}
@@ -1131,59 +1178,71 @@ function AuditLogTab() {
         </div>
       ) : (
         <div className="overflow-hidden rounded-xl border border-[var(--border)] bg-[var(--surface)]">
-          <div className="hidden lg:grid grid-cols-[155px_185px_90px_130px_minmax(0,1fr)] items-center gap-3 border-b border-[var(--border)] bg-[var(--surface-elevated)] px-4 py-2.5 text-xs font-medium text-[var(--fg-muted)]">
-            <span>Waktu</span>
-            <span>Aksi</span>
-            <span>Status</span>
-            <span>IP</span>
-            <span>Target / Detail</span>
+          <div className="overflow-x-auto">
+            <div className="lg:min-w-[820px]">
+              <div
+                className={cn(
+                  "hidden lg:grid items-center gap-3 border-b border-[var(--border)] bg-[var(--surface-elevated)] px-4 py-2.5 text-xs font-medium text-[var(--fg-muted)]",
+                  AUDIT_GRID_COLS,
+                )}
+              >
+                <span>Waktu</span>
+                <span>Aksi</span>
+                <span>Status</span>
+                <span>IP</span>
+                <span>Target / Detail</span>
+              </div>
+
+              <ul className="divide-y divide-[var(--border)]">
+                {entries.map((entry) => {
+                  const badgeVariant =
+                    entry.status === "ok"
+                      ? "success"
+                      : entry.status === "fail"
+                        ? "danger"
+                        : "neutral";
+                  const statusLabel =
+                    entry.status === "ok"
+                      ? "Berhasil"
+                      : entry.status === "fail"
+                        ? "Gagal"
+                        : entry.status;
+                  const targetSummary = [entry.target_path, entry.details]
+                    .filter(Boolean)
+                    .join(" — ");
+
+                  return (
+                    <li
+                      key={entry.id}
+                      className={cn(
+                        "flex flex-col lg:grid lg:items-center gap-2 lg:gap-3 px-4 py-3 text-xs",
+                        AUDIT_GRID_COLS,
+                      )}
+                    >
+                      <span className="min-w-0 tabular-nums text-[var(--fg-muted)]">
+                        {formatDateTime(entry.time)}
+                      </span>
+                      <div className="flex flex-wrap items-center gap-2 lg:block min-w-0">
+                        <span className="font-mono text-[var(--fg)] break-all">{entry.action}</span>
+                        <Badge variant={badgeVariant} className="lg:hidden">
+                          {statusLabel}
+                        </Badge>
+                      </div>
+                      <div className="hidden lg:block min-w-0">
+                        <Badge variant={badgeVariant}>{statusLabel}</Badge>
+                      </div>
+                      <span className="min-w-0 font-mono text-[var(--fg-muted)] break-all">
+                        {entry.ip || "-"}
+                      </span>
+                      <span className="min-w-0 text-[var(--fg-muted)] break-words">
+                        {targetSummary || "—"}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           </div>
-
-          <ul className="divide-y divide-[var(--border)]">
-            {entries.map((entry) => {
-              const badgeVariant =
-                entry.status === "ok"
-                  ? "success"
-                  : entry.status === "fail"
-                    ? "danger"
-                    : "neutral";
-              const statusLabel =
-                entry.status === "ok"
-                  ? "Berhasil"
-                  : entry.status === "fail"
-                    ? "Gagal"
-                    : entry.status;
-              const targetSummary = [entry.target_path, entry.details]
-                .filter(Boolean)
-                .join(" — ");
-
-              return (
-                <li
-                  key={entry.id}
-                  className="flex flex-col lg:grid lg:grid-cols-[155px_185px_90px_130px_minmax(0,1fr)] lg:items-center gap-2 lg:gap-3 px-4 py-3 text-xs"
-                >
-                  <span className="tabular-nums text-[var(--fg-muted)]">
-                    {formatDateTime(entry.time)}
-                  </span>
-                  <div className="flex flex-wrap items-center gap-2 lg:block min-w-0">
-                    <span className="font-mono text-[var(--fg)] break-all">{entry.action}</span>
-                    <Badge variant={badgeVariant} className="lg:hidden">
-                      {statusLabel}
-                    </Badge>
-                  </div>
-                  <div className="hidden lg:block">
-                    <Badge variant={badgeVariant}>{statusLabel}</Badge>
-                  </div>
-                  <span className="font-mono text-[var(--fg-muted)] break-all">
-                    {entry.ip || "-"}
-                  </span>
-                  <span className="text-[var(--fg-muted)] break-words">
-                    {targetSummary || "—"}
-                  </span>
-                </li>
-              );
-            })}
-          </ul>
         </div>
       )}
 
@@ -1219,79 +1278,55 @@ function AuditLogTab() {
   );
 }
 
-const ADMIN_TABS: Array<{ key: AdminTab; label: string; Icon: typeof Users }> = [
-  { key: "users", label: "Pengguna", Icon: Users },
-  { key: "settings", label: "Penyimpanan & Pengaturan", Icon: HardDrive },
-  { key: "audit", label: "Audit Log", Icon: ScrollText },
+const ADMIN_TABS: TabItem<AdminTab>[] = [
+  {
+    value: "users",
+    label: "Pengguna",
+    icon: <Users className="h-4 w-4 shrink-0" aria-hidden="true" />,
+  },
+  {
+    value: "settings",
+    label: "Penyimpanan & Pengaturan",
+    icon: <HardDrive className="h-4 w-4 shrink-0" aria-hidden="true" />,
+  },
+  {
+    value: "audit",
+    label: "Audit Log",
+    icon: <ScrollText className="h-4 w-4 shrink-0" aria-hidden="true" />,
+  },
 ];
 
 export function AdminView({ currentUserId }: { currentUserId: string }) {
   const [activeTab, setActiveTab] = useState<AdminTab>("users");
-  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const hasSwitchedTabRef = useRef(false);
 
-  const handleTabKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    const idx = ADMIN_TABS.findIndex((t) => t.key === activeTab);
-    let nextIdx = -1;
-    if (event.key === "ArrowRight") nextIdx = (idx + 1) % ADMIN_TABS.length;
-    else if (event.key === "ArrowLeft") nextIdx = (idx - 1 + ADMIN_TABS.length) % ADMIN_TABS.length;
-    else if (event.key === "Home") nextIdx = 0;
-    else if (event.key === "End") nextIdx = ADMIN_TABS.length - 1;
-    if (nextIdx >= 0) {
-      event.preventDefault();
-      setActiveTab(ADMIN_TABS[nextIdx].key);
-      tabRefs.current[nextIdx]?.focus();
-    }
+  const handleTabChange = (next: AdminTab) => {
+    hasSwitchedTabRef.current = true;
+    setActiveTab(next);
   };
 
   return (
     <section className="w-full space-y-5 view-enter">
-      <div>
-        <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)]">Admin</h1>
-        <p className="mt-1 text-sm text-[var(--fg-muted)]">
-          Kelola pengguna, kuota penyimpanan, pengaturan sistem, dan log audit.
-        </p>
-      </div>
+      <PageHeader
+        title="Admin"
+        description="Kelola pengguna, kuota penyimpanan, pengaturan sistem, dan log audit."
+      />
+
+      <AnimatedTabs
+        items={ADMIN_TABS}
+        value={activeTab}
+        onChange={handleTabChange}
+        variant="underline"
+        ariaLabel="Menu administrator"
+        idPrefix="admin"
+      />
 
       <div
-        role="tablist"
-        aria-label="Menu administrator"
-        onKeyDown={handleTabKeyDown}
-        className="flex items-center gap-1 overflow-x-auto border-b border-[var(--border)]"
-      >
-        {ADMIN_TABS.map((tab, idx) => {
-          const Icon = tab.Icon;
-          const selected = activeTab === tab.key;
-          return (
-            <button
-              key={tab.key}
-              ref={(el) => {
-                tabRefs.current[idx] = el;
-              }}
-              id={`admin-tab-${tab.key}`}
-              role="tab"
-              type="button"
-              aria-selected={selected}
-              aria-controls={`admin-panel-${tab.key}`}
-              tabIndex={selected ? 0 : -1}
-              onClick={() => setActiveTab(tab.key)}
-              className={cn(
-                "inline-flex min-h-[44px] sm:min-h-[40px] shrink-0 items-center gap-2 border-b-2 px-3.5 text-sm font-medium whitespace-nowrap transition-colors",
-                selected
-                  ? "border-[var(--accent)] text-[var(--fg)]"
-                  : "border-transparent text-[var(--fg-muted)] hover:text-[var(--fg)]",
-              )}
-            >
-              <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              <span>{tab.label}</span>
-            </button>
-          );
-        })}
-      </div>
-
-      <div
+        key={activeTab}
         id={`admin-panel-${activeTab}`}
         role="tabpanel"
         aria-labelledby={`admin-tab-${activeTab}`}
+        className={hasSwitchedTabRef.current ? "tab-panel-enter" : undefined}
       >
         {activeTab === "users" && <UsersTab currentUserId={currentUserId} />}
         {activeTab === "settings" && <StorageSettingsTab />}

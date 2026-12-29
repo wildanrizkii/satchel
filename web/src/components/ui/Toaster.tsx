@@ -1,20 +1,14 @@
 import { Ban, CheckCheck, Info, Loader2, TriangleAlert, X } from "lucide-react";
 import { Toaster as SonnerToaster, type ToasterProps } from "sonner";
 
-interface SatchelToasterProps extends Omit<ToasterProps, "theme"> {
-  theme?: "light" | "dark";
-}
-
 export function Toaster({
-  theme,
   closeButton = true,
   position = "top-center",
   duration = 4000,
   ...props
-}: SatchelToasterProps) {
+}: Omit<ToasterProps, "theme">) {
   return (
     <SonnerToaster
-      theme={theme}
       position={position}
       closeButton={closeButton}
       duration={duration}

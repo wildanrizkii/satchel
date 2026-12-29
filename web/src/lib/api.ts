@@ -7,9 +7,13 @@ import type {
   CreateShareInput,
   CreateUserInput,
   DirectoryEntry,
+  FileComment,
   FileEntry,
   FileListResponse,
   FileSearchResponse,
+  NotificationsResponse,
+  PhotoAlbum,
+  PhotosResponse,
   PublicShareInfo,
   RecalculateResult,
   RecentFileEntry,
@@ -25,6 +29,10 @@ import type {
   UploadCompleteResponse,
   UploadSession,
   User,
+  UserPreferences,
+  WorkspaceInvite,
+  WorkspaceInviteRole,
+  WorkspaceMembersResponse,
 } from "../types";
 
 export class ApiError extends Error {
@@ -44,6 +52,11 @@ export class ApiError extends Error {
 type UnauthorizedHandler = () => void;
 
 let unauthorizedHandler: UnauthorizedHandler | null = null;
+let authEpoch = 0;
+
+export function bumpAuthEpoch() {
+  authEpoch += 1;
+}
 
 export function setUnauthorizedHandler(handler: UnauthorizedHandler | null) {
   unauthorizedHandler = handler;
@@ -56,6 +69,7 @@ interface RequestOptions extends RequestInit {
 
 async function request<T>(url: string, options: RequestOptions = {}): Promise<T> {
   const { json, skipUnauthorizedHandler, headers: initHeaders, ...rest } = options;
+  const reqEpoch = authEpoch;
   const headers = new Headers(initHeaders);
   let body = rest.body;
 
@@ -78,7 +92,7 @@ async function request<T>(url: string, options: RequestOptions = {}): Promise<T>
     return JSON.parse(text) as T;
   }
 
-  let message = `Permintaan gagal (${res.status})`;
+  let message = `Request failed (${res.status})`;
   try {
     const payload = (await res.json()) as { error?: unknown };
     if (typeof payload?.error === "string" && payload.error.trim()) {
@@ -88,7 +102,7 @@ async function request<T>(url: string, options: RequestOptions = {}): Promise<T>
     // Keep status fallback when response is not JSON.
   }
 
-  if (res.status === 401 && !skipUnauthorizedHandler && unauthorizedHandler) {
+  if (res.status === 401 && !skipUnauthorizedHandler && unauthorizedHandler && reqEpoch === authEpoch) {
     unauthorizedHandler();
   }
 
@@ -121,8 +135,9 @@ export const api = {
       skipUnauthorizedHandler: true,
     });
   },
-  me() {
+  me(signal?: AbortSignal) {
     return request<AuthSession>("/api/auth/me", {
+      signal,
       skipUnauthorizedHandler: true,
     });
   },
@@ -138,8 +153,8 @@ export const api = {
       json: input,
     });
   },
-  listSessions() {
-    return request<{ sessions: ActiveSessionInfo[] }>("/api/auth/sessions");
+  listSessions(signal?: AbortSignal) {
+    return request<{ sessions: ActiveSessionInfo[] }>("/api/auth/sessions", { signal });
   },
   revokeSession(id: string) {
     return request<{ ok: boolean }>(`/api/auth/sessions/${encodeURIComponent(id)}`, {
@@ -156,11 +171,11 @@ export const api = {
   },
 
   // Files
-  listFiles(path: string, sort: SortField = "name", dir: SortDirection = "asc") {
-    return request<FileListResponse>(`/api/files/list${buildQuery({ path, sort, dir })}`);
+  listFiles(path: string, sort: SortField = "name", dir: SortDirection = "asc", signal?: AbortSignal) {
+    return request<FileListResponse>(`/api/files/list${buildQuery({ path, sort, dir })}`, { signal });
   },
-  searchFiles(path: string, q: string) {
-    return request<FileSearchResponse>(`/api/files/search${buildQuery({ path, q })}`);
+  searchFiles(path: string, q: string, signal?: AbortSignal) {
+    return request<FileSearchResponse>(`/api/files/search${buildQuery({ path, q })}`, { signal });
   },
   mkdir(parentPath: string, name: string) {
     return request<{ path: string }>("/api/files/mkdir", {
@@ -202,6 +217,7 @@ export const api = {
     return `/api/files/download${buildQuery({ paths: paths.join(",") })}`;
   },
   async downloadZipPost(paths: string[]): Promise<Blob> {
+    const reqEpoch = authEpoch;
     const res = await fetch("/api/files/download-zip", {
       method: "POST",
       credentials: "same-origin",
@@ -211,7 +227,7 @@ export const api = {
     if (res.ok) {
       return res.blob();
     }
-    let message = `Permintaan gagal (${res.status})`;
+    let message = `Request failed (${res.status})`;
     try {
       const payload = (await res.json()) as { error?: unknown };
       if (typeof payload?.error === "string" && payload.error.trim()) {
@@ -220,7 +236,7 @@ export const api = {
     } catch {
       // Keep status fallback when response is not JSON.
     }
-    if (res.status === 401 && unauthorizedHandler) {
+    if (res.status === 401 && unauthorizedHandler && reqEpoch === authEpoch) {
       unauthorizedHandler();
     }
     throw new ApiError(res.status, message);
@@ -237,8 +253,8 @@ export const api = {
       { signal },
     );
   },
-  listStarred() {
-    return request<{ entries: FileEntry[] }>("/api/files/starred");
+  listStarred(signal?: AbortSignal) {
+    return request<{ entries: FileEntry[] }>("/api/files/starred", { signal });
   },
   setStarred(path: string, starred: boolean) {
     return request<{ path: string; starred: boolean }>("/api/files/star", {
@@ -246,11 +262,11 @@ export const api = {
       json: { path, starred },
     });
   },
-  listRecent() {
-    return request<{ entries: RecentFileEntry[] }>("/api/files/recent");
+  listRecent(signal?: AbortSignal) {
+    return request<{ entries: RecentFileEntry[] }>("/api/files/recent", { signal });
   },
-  getStorageSummary() {
-    return request<StorageSummary>("/api/storage/summary");
+  getStorageSummary(signal?: AbortSignal) {
+    return request<StorageSummary>("/api/storage/summary", { signal });
   },
 
   // Drive uploads
@@ -349,10 +365,16 @@ export const api = {
       skipUnauthorizedHandler: true,
     });
   },
-  listShareFiles(token: string, path: string, sort: SortField = "name", dir: SortDirection = "asc") {
+  listShareFiles(
+    token: string,
+    path: string,
+    sort: SortField = "name",
+    dir: SortDirection = "asc",
+    signal?: AbortSignal,
+  ) {
     return request<FileListResponse>(
       `/api/s/${encodeURIComponent(token)}/list${buildQuery({ path, sort, dir })}`,
-      { skipUnauthorizedHandler: true },
+      { signal, skipUnauthorizedHandler: true },
     );
   },
   getShareDownloadUrl(token: string, path: string) {
@@ -446,8 +468,8 @@ export const api = {
   },
 
   // Admin
-  adminListUsers() {
-    return request<{ users: User[] }>("/api/admin/users");
+  adminListUsers(signal?: AbortSignal) {
+    return request<{ users: User[] }>("/api/admin/users", { signal });
   },
   adminCreateUser(input: CreateUserInput) {
     return request<User>("/api/admin/users", {
@@ -472,8 +494,8 @@ export const api = {
       method: "POST",
     });
   },
-  adminGetSettings() {
-    return request<AdminSettings>("/api/admin/settings");
+  adminGetSettings(signal?: AbortSignal) {
+    return request<AdminSettings>("/api/admin/settings", { signal });
   },
   adminUpdateSettings(input: Partial<AdminSettings>) {
     return request<AdminSettings>("/api/admin/settings", {
@@ -481,7 +503,94 @@ export const api = {
       json: input,
     });
   },
-  adminListAudit(params: { action?: string; status?: string; q?: string; page?: number; limit?: number }) {
-    return request<AuditListResponse>(`/api/admin/audit${buildQuery(params)}`);
+  adminListAudit(
+    params: { action?: string; status?: string; q?: string; page?: number; limit?: number },
+    signal?: AbortSignal,
+  ) {
+    return request<AuditListResponse>(`/api/admin/audit${buildQuery(params)}`, { signal });
+  },
+
+  // Workspace Photos & Albums
+  listPhotos(signal?: AbortSignal) {
+    return request<PhotosResponse>("/api/photos", { signal });
+  },
+  createPhotoAlbum(name: string) {
+    return request<PhotoAlbum>("/api/photos/albums", {
+      method: "POST",
+      json: { name },
+    });
+  },
+  deletePhotoAlbum(id: string) {
+    return request<{ ok: boolean }>(`/api/photos/albums/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
+  addPhotoToAlbum(albumId: string, relPath: string) {
+    return request<{ ok: boolean }>(`/api/photos/albums/${encodeURIComponent(albumId)}/items`, {
+      method: "POST",
+      json: { rel_path: relPath },
+    });
+  },
+  removePhotoFromAlbum(albumId: string, relPath: string) {
+    return request<{ ok: boolean }>(
+      `/api/photos/albums/${encodeURIComponent(albumId)}/items${buildQuery({ path: relPath })}`,
+      { method: "DELETE" },
+    );
+  },
+
+  // File Comments
+  listFileComments(path: string, signal?: AbortSignal) {
+    return request<{ comments: FileComment[] }>(`/api/files/comments${buildQuery({ path })}`, {
+      signal,
+    });
+  },
+  createFileComment(path: string, body: string) {
+    return request<FileComment>("/api/files/comments", {
+      method: "POST",
+      json: { path, body },
+    });
+  },
+  deleteFileComment(id: string) {
+    return request<{ ok: boolean }>(`/api/files/comments/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
+
+  // Notifications & Activity
+  listNotifications(signal?: AbortSignal) {
+    return request<NotificationsResponse>("/api/notifications", { signal });
+  },
+  markNotificationRead(input: { id?: string; all?: boolean }) {
+    return request<{ ok: boolean }>("/api/notifications/read", {
+      method: "POST",
+      json: input,
+    });
+  },
+
+  // Workspace Members & Invites
+  listWorkspaceMembers(signal?: AbortSignal) {
+    return request<WorkspaceMembersResponse>("/api/workspace/members", { signal });
+  },
+  createWorkspaceInvite(input: { email: string; role: WorkspaceInviteRole; note?: string }) {
+    return request<WorkspaceInvite>("/api/workspace/invites", {
+      method: "POST",
+      json: input,
+    });
+  },
+  revokeWorkspaceInvite(id: string) {
+    return request<{ ok: boolean }>(`/api/workspace/invites/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+  },
+
+  // User Preferences
+  getPreferences(signal?: AbortSignal) {
+    return request<UserPreferences>("/api/auth/preferences", { signal });
+  },
+  updatePreferences(input: UserPreferences) {
+    return request<UserPreferences>("/api/auth/preferences", {
+      method: "PUT",
+      json: input,
+    });
   },
 };

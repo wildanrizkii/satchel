@@ -101,13 +101,13 @@ func (s *server) handleStorageSummary(w http.ResponseWriter, r *http.Request) {
 		key   string
 		label string
 	}{
-		{"images", "Gambar"},
-		{"videos", "Video"},
+		{"images", "Photos"},
+		{"videos", "Videos"},
 		{"audio", "Audio"},
-		{"documents", "Dokumen"},
-		{"archives", "Arsip"},
-		{"code", "Kode"},
-		{"other", "Lainnya"},
+		{"documents", "Documents"},
+		{"archives", "Archives"},
+		{"code", "Code"},
+		{"other", "Other"},
 	}
 	catMap := make(map[string]*storageCategorySummary, len(order))
 	for _, o := range order {

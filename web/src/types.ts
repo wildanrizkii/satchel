@@ -272,3 +272,95 @@ export interface RecalculateResult {
   username: string;
   used_bytes: number;
 }
+
+export interface PhotoEntry {
+  name: string;
+  rel_path: string;
+  size: number;
+  mod_time: string;
+  mime_type: string;
+  width: number;
+  height: number;
+  starred: boolean;
+  album_ids: string[];
+}
+
+export interface PhotoAlbum {
+  id: string;
+  name: string;
+  count: number;
+  created_at: string;
+}
+
+export interface PhotosResponse {
+  photos: PhotoEntry[];
+  albums: PhotoAlbum[];
+  total_count: number;
+  total_bytes: number;
+}
+
+export interface FileComment {
+  id: string;
+  target_rel_path: string;
+  author_user_id: string;
+  author_username: string;
+  author_name: string;
+  body: string;
+  created_at: string;
+}
+
+export type NotificationKind = "comment" | "share" | "upload" | "invite" | "system";
+
+export interface NotificationItem {
+  id: string;
+  actor_name: string;
+  kind: NotificationKind;
+  message: string;
+  target_path: string;
+  target_name: string;
+  read_at: string | null;
+  created_at: string;
+}
+
+export interface NotificationsResponse {
+  notifications: NotificationItem[];
+  unread_count: number;
+}
+
+export interface WorkspaceMember {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string | null;
+  role: UserRole;
+}
+
+export type WorkspaceInviteRole = "admin" | "editor" | "viewer";
+
+export interface WorkspaceInvite {
+  id: string;
+  email: string;
+  role: WorkspaceInviteRole;
+  note: string;
+  status: string;
+  created_at: string;
+}
+
+export interface WorkspaceMembersResponse {
+  members: WorkspaceMember[];
+  invites: WorkspaceInvite[];
+  invite_link: string;
+}
+
+export interface UserPreferences {
+  workspace_name: string;
+  job_role: string;
+  language: string;
+  timezone: string;
+  auto_sync: boolean;
+  show_file_extensions: boolean;
+  show_suggested_files: boolean;
+  notify_comments: boolean;
+  notify_shares: boolean;
+  notify_storage_alerts: boolean;
+}

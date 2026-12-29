@@ -269,6 +269,31 @@ func (s *server) handleSharesCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.logAudit(r.Context(), u.ID, sh.ID, "share.create", "ok", s.clientIP(r), sh.TargetRelPath, sh.Mode+":"+sh.Permission)
+	actorName := u.DisplayName
+	if actorName == "" {
+		actorName = u.Username
+	}
+	targetName := targetBaseName(sh.TargetRelPath)
+	s.recordNotification(
+		r.Context(),
+		u.ID,
+		actorName,
+		"share",
+		fmt.Sprintf("shared %s with %s access", targetName, sh.Permission),
+		sh.TargetRelPath,
+		targetName,
+	)
+	for _, recipient := range sh.Users {
+		s.recordNotification(
+			r.Context(),
+			recipient.UserID,
+			actorName,
+			"share",
+			fmt.Sprintf("shared %s with you", targetName),
+			sh.TargetRelPath,
+			targetName,
+		)
+	}
 	writeJSON(w, http.StatusCreated, sh)
 }
 
