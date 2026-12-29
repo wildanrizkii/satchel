@@ -1,0 +1,142 @@
+name: Build, Test & Deploy satchel
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-satchel
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install frontend dependencies, typecheck & build
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Vet and run tests on Linux
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Cross-compile ARM64 and AMD64 static binaries
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          mkdir -p dist
+          GOOS=linux GOARCH=arm64 go build -trimpath -ldflags="-s -w" -o dist/satchel-linux-arm64 .
+          GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/satchel-linux-amd64 .
+          ls -lh dist/
+
+      - name: Upload ARM64 hub artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: satchel-linux-arm64
+          path: dist/satchel-linux-arm64
+
+      - name: Upload AMD64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: satchel-linux-amd64
+          path: dist/satchel-linux-amd64
+
+  deploy:
+    needs: build-and-test
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Download ARM64 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: satchel-linux-arm64
+          path: dist
+
+      - name: Connect to Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          authkey: ${{ secrets.TS_AUTHKEY }}
+          hostname: github-actions-b860h-satchel-deploy
+
+      - name: Deploy binary to b860h-server
+        env:
+          STB_HOST: ${{ secrets.STB_HOST }}
+          STB_USER: ${{ secrets.STB_USER }}
+          STB_PORT: ${{ secrets.STB_PORT }}
+          STB_SSH_KEY: ${{ secrets.STB_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          HOST="${STB_HOST}"
+          USER="${STB_USER:-root}"
+          PORT="${STB_PORT:-22}"
+
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$STB_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$PORT" -H "$HOST" >> ~/.ssh/known_hosts 2>/dev/null || true
+
+          ssh -p "$PORT" -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new \
+            "${USER}@${HOST}" \
+            'set -euo pipefail
+             systemctl cat satchel.service >/dev/null 2>&1 || { echo "ERROR: satchel.service unit not found on host"; exit 1; }
+             for d in /usr/local/bin /tmp; do
+               AVAIL_KB=$(df -Pk "$d" | tail -n 1 | tr -s " " | cut -d " " -f4)
+               if [ "$AVAIL_KB" -lt 40960 ]; then
+                 echo "ERROR: less than 40 MB free on $d (${AVAIL_KB} KB)"
+                 exit 1
+               fi
+             done'
+
+          scp -P "$PORT" -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new \
+            dist/satchel-linux-arm64 "${USER}@${HOST}:/tmp/satchel"
+
+          ssh -p "$PORT" -i ~/.ssh/id_deploy -o StrictHostKeyChecking=accept-new \
+            "${USER}@${HOST}" \
+            'set -euo pipefail
+             test -s /tmp/satchel || { echo "ERROR: uploaded binary is empty"; exit 1; }
+             if [ -f /usr/local/bin/satchel ]; then
+               cp -f /usr/local/bin/satchel /usr/local/bin/satchel.bak
+             fi
+             mv -f /tmp/satchel /usr/local/bin/satchel
+             chmod +x /usr/local/bin/satchel
+             if ! (systemctl restart satchel && sleep 2 && systemctl is-active --quiet satchel); then
+               echo "ERROR: satchel failed to start; recent logs:"
+               journalctl -u satchel -n 30 --no-pager || true
+               if [ -f /usr/local/bin/satchel.bak ]; then
+                 echo "Rolling back to previous binary..."
+                 mv -f /usr/local/bin/satchel.bak /usr/local/bin/satchel
+                 chmod +x /usr/local/bin/satchel
+                 systemctl restart satchel || true
+               fi
+               exit 1
+             fi
+             rm -f /usr/local/bin/satchel.bak
+             systemctl is-active satchel'
