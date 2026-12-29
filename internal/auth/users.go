@@ -228,10 +228,18 @@ func (s *UserStore) UpdateUser(ctx context.Context, id string, patch UserPatch) 
 		return s.GetByID(ctx, id)
 	}
 
+	revokeSessions := patch.Password != nil || (patch.Disabled != nil && *patch.Disabled)
+
 	sets = append(sets, "updated_at = ?")
 	args = append(args, time.Now().UTC().Format(time.RFC3339), id)
 
-	res, err := s.db.SQL().ExecContext(
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return User{}, fmt.Errorf("begin update user tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	res, err := tx.ExecContext(
 		ctx,
 		"UPDATE users SET "+strings.Join(sets, ", ")+" WHERE id = ?",
 		args...,
@@ -246,7 +254,24 @@ func (s *UserStore) UpdateUser(ctx context.Context, id string, patch UserPatch) 
 	if affected == 0 {
 		return User{}, ErrNotFound
 	}
-	return s.GetByID(ctx, id)
+	if revokeSessions {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, id); err != nil {
+			return User{}, fmt.Errorf("revoke user sessions: %w", err)
+		}
+	}
+	u, err := scanUser(tx.QueryRowContext(
+		ctx,
+		`SELECT id, username, display_name, role, quota_bytes, used_bytes, disabled, created_at, updated_at
+		 FROM users WHERE id = ?`,
+		id,
+	))
+	if err != nil {
+		return User{}, fmt.Errorf("read updated user: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return User{}, fmt.Errorf("commit update user: %w", err)
+	}
+	return u, nil
 }
 
 func (s *UserStore) DeleteUser(ctx context.Context, id string) error {

@@ -52,6 +52,12 @@ func TestPasswordHashAndVerify(t *testing.T) {
 	if VerifyPassword("correct horse battery staple", kdf, "not-hex", hashHex) {
 		t.Fatal("expected VerifyPassword to reject malformed salt")
 	}
+	if VerifyPassword("correct horse battery staple", kdf, saltHex[:32], hashHex) {
+		t.Fatal("expected VerifyPassword to reject short salt")
+	}
+	if VerifyPassword("correct horse battery staple", kdf, saltHex, hashHex[:32]) {
+		t.Fatal("expected VerifyPassword to reject short hash")
+	}
 
 	_, salt2, hash2, err := HashPassword("correct horse battery staple")
 	if err != nil {
@@ -295,7 +301,7 @@ func TestSessionCreateLookupDeleteAndPurge(t *testing.T) {
 		t.Fatalf("expected 1 purged session, got %d err=%v", purged, err)
 	}
 
-	// Disabled user must be rejected even while session is unexpired.
+	// Disabled user must be rejected even while session is unexpired, and old sessions must be revoked.
 	disabled := true
 	if _, err := users.UpdateUser(ctx, u.ID, UserPatch{Disabled: &disabled}); err != nil {
 		t.Fatalf("disable user: %v", err)
@@ -303,7 +309,26 @@ func TestSessionCreateLookupDeleteAndPurge(t *testing.T) {
 	if _, err := sessions.Lookup(ctx, rawToken); err == nil {
 		t.Fatal("expected Lookup to reject disabled user")
 	}
+	enabled := false
+	if _, err := users.UpdateUser(ctx, u.ID, UserPatch{Disabled: &enabled}); err != nil {
+		t.Fatalf("re-enable user: %v", err)
+	}
+	if _, err := sessions.Lookup(ctx, rawToken); err == nil {
+		t.Fatal("expected session created before disable to remain revoked after re-enable")
+	}
 
+	// Password reset must also revoke existing sessions.
+	resetToken, _, err := sessions.Create(ctx, u.ID, "192.168.1.5", "reset-agent")
+	if err != nil {
+		t.Fatalf("Create reset test session: %v", err)
+	}
+	newPass := "pw-rotated"
+	if _, err := users.UpdateUser(ctx, u.ID, UserPatch{Password: &newPass}); err != nil {
+		t.Fatalf("reset password: %v", err)
+	}
+	if _, err := sessions.Lookup(ctx, resetToken); err == nil {
+		t.Fatal("expected password reset to revoke existing session")
+	}
 	if err := sessions.Delete(ctx, rawToken); err != nil {
 		t.Fatalf("Delete session: %v", err)
 	}
@@ -407,6 +432,15 @@ func TestClientIPIgnoresSpoofedHeadersFromUntrustedPeer(t *testing.T) {
 	xffReq.Header.Set("X-Forwarded-For", "1.1.1.1, 198.51.100.42, 10.0.0.5")
 	if got := ClientIP(xffReq, trusted); got != "198.51.100.42" {
 		t.Fatalf("expected right-to-left XFF IP 198.51.100.42, got %q", got)
+	}
+
+	// Multiple X-Forwarded-For header lines must be joined so attacker's first line cannot mask proxy's appended line.
+	multiXFF := httptest.NewRequest(http.MethodGet, "http://satchel.local/", nil)
+	multiXFF.RemoteAddr = "127.0.0.1:4000"
+	multiXFF.Header.Add("X-Forwarded-For", "1.1.1.1")
+	multiXFF.Header.Add("X-Forwarded-For", "198.51.100.77, 10.0.0.5")
+	if got := ClientIP(multiXFF, trusted); got != "198.51.100.77" {
+		t.Fatalf("expected joined XFF IP 198.51.100.77, got %q", got)
 	}
 }
 

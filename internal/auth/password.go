@@ -33,11 +33,11 @@ func VerifyPassword(plain, kdf, saltHex, hashHex string) bool {
 		return false
 	}
 	salt, err := hex.DecodeString(saltHex)
-	if err != nil || len(salt) == 0 {
+	if err != nil || len(salt) != passwordSaltLen {
 		return false
 	}
 	want, err := hex.DecodeString(hashHex)
-	if err != nil || len(want) == 0 {
+	if err != nil || len(want) != passwordKeyLen {
 		return false
 	}
 	got, err := pbkdf2.Key(sha256.New, plain, salt, pbkdf2Iterations, len(want))

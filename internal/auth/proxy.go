@@ -26,7 +26,7 @@ func ClientIP(r *http.Request, trusted []net.IPNet) string {
 		}
 	}
 
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+	if xff := strings.Join(r.Header.Values("X-Forwarded-For"), ","); xff != "" {
 		parts := strings.Split(xff, ",")
 		var leftmostValid net.IP
 		for i := len(parts) - 1; i >= 0; i-- {
