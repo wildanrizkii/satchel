@@ -417,11 +417,6 @@ func (s *Service) GetByToken(ctx context.Context, token string) (Share, error) {
 		}
 		return Share{}, fmt.Errorf("get share by token: %w", err)
 	}
-	users, err := s.loadShareUsers(ctx, sh.ID)
-	if err != nil {
-		return Share{}, err
-	}
-	sh.Users = users
 	return sh, nil
 }
 
@@ -501,7 +496,7 @@ func (s *Service) ListByOwner(ctx context.Context, ownerID string) ([]Share, err
 			continue
 		}
 		if _, err := s.store.Stat(ctx, list[i].OwnerID, list[i].TargetRelPath); err != nil {
-			if errors.Is(err, storage.ErrNotFound) {
+			if errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrInvalidPath) {
 				list[i].Broken = true
 			} else {
 				return nil, fmt.Errorf("stat share target %q: %w", list[i].TargetRelPath, err)
@@ -578,17 +573,26 @@ func (s *Service) VerifyPasscode(ctx context.Context, token, passcode string) (s
 		return "", ErrNotFound
 	}
 	var id string
-	var passcodeHash sql.NullString
+	var passcodeHash, revokedAt, expiresAt sql.NullString
 	err := s.db.SQL().QueryRowContext(
 		ctx,
-		`SELECT id, passcode_hash FROM shares WHERE token = ?`,
+		`SELECT id, passcode_hash, revoked_at, expires_at FROM shares WHERE token = ?`,
 		token,
-	).Scan(&id, &passcodeHash)
+	).Scan(&id, &passcodeHash, &revokedAt, &expiresAt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", ErrNotFound
 		}
 		return "", fmt.Errorf("lookup share passcode: %w", err)
+	}
+	if revokedAt.Valid {
+		return "", ErrGone
+	}
+	if expiresAt.Valid {
+		exp := expiresAt.String
+		if isExpired(&exp, time.Now().UTC()) {
+			return "", ErrGone
+		}
 	}
 	if !passcodeHash.Valid || passcodeHash.String == "" {
 		return "", ErrInvalidInput
@@ -697,6 +701,9 @@ func (s *Service) ResolveAccess(ctx context.Context, token string, user *auth.Us
 	if _, err := s.store.Stat(ctx, sh.OwnerID, sh.TargetRelPath); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return ResolvedAccess{}, http.StatusNotFound, ErrNotFound
+		}
+		if errors.Is(err, storage.ErrInvalidPath) {
+			return ResolvedAccess{}, http.StatusForbidden, ErrForbidden
 		}
 		return ResolvedAccess{}, http.StatusInternalServerError, err
 	}

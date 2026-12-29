@@ -143,6 +143,16 @@ func TestUsersModeRejectsUnauthenticatedAndUnlistedUser(t *testing.T) {
 	if bobAccess.EffectivePerm != PermEditor || bobAccess.SubRelPath != "docs/spec.txt" {
 		t.Fatalf("listed user: unexpected access %+v", bobAccess)
 	}
+	if len(bobAccess.Share.Users) != 0 || len(ownerAccess.Share.Users) != 0 {
+		t.Fatalf("ResolveAccess must not expose recipient list: bob=%+v owner=%+v", bobAccess.Share.Users, ownerAccess.Share.Users)
+	}
+	byTok, err := env.svc.GetByToken(env.ctx, sh.Token)
+	if err != nil {
+		t.Fatalf("get by token: %v", err)
+	}
+	if byTok.Users == nil || len(byTok.Users) != 0 {
+		t.Fatalf("GetByToken must return empty non-nil Users slice, got %+v", byTok.Users)
+	}
 
 	if _, status, err := env.svc.ResolveAccess(env.ctx, "missing-token", &env.owner, "", ""); status != http.StatusNotFound || err == nil {
 		t.Fatalf("missing token: expected 404 and err, got status=%d err=%v", status, err)
@@ -233,7 +243,11 @@ func TestTokenModePasscodeExpiryAndRevoke(t *testing.T) {
 		t.Fatalf("cleared passcode access: expected 200, got status=%d err=%v", status, err)
 	}
 
-	// Expired share -> 410.
+	// Expired share -> 410 and VerifyPasscode rejects without checking passcode.
+	rePass := "check-active"
+	if _, err := env.svc.Update(env.ctx, env.owner.ID, sh.ID, UpdateRequest{Passcode: &rePass}); err != nil {
+		t.Fatalf("restore passcode: %v", err)
+	}
 	past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
 	pastPtr := &past
 	if _, err := env.svc.Update(env.ctx, env.owner.ID, sh.ID, UpdateRequest{ExpiresAt: &pastPtr}); err != nil {
@@ -242,8 +256,11 @@ func TestTokenModePasscodeExpiryAndRevoke(t *testing.T) {
 	if _, status, err := env.svc.ResolveAccess(env.ctx, sh.Token, nil, "", ""); status != http.StatusGone || err == nil {
 		t.Fatalf("expired share: expected 410, got status=%d err=%v", status, err)
 	}
+	if _, err := env.svc.VerifyPasscode(env.ctx, sh.Token, "wrong-pass"); !errors.Is(err, ErrGone) {
+		t.Fatalf("expired VerifyPasscode: expected ErrGone, got %v", err)
+	}
 
-	// Clear expiry, then revoke -> 410.
+	// Clear expiry, then revoke -> 410 and VerifyPasscode rejects without checking passcode.
 	var clearExp *string
 	if _, err := env.svc.Update(env.ctx, env.owner.ID, sh.ID, UpdateRequest{ExpiresAt: &clearExp}); err != nil {
 		t.Fatalf("clear expiry: %v", err)
@@ -256,6 +273,9 @@ func TestTokenModePasscodeExpiryAndRevoke(t *testing.T) {
 	}
 	if _, status, err := env.svc.ResolveAccess(env.ctx, sh.Token, nil, "", ""); status != http.StatusGone || err == nil {
 		t.Fatalf("revoked share: expected 410, got status=%d err=%v", status, err)
+	}
+	if _, err := env.svc.VerifyPasscode(env.ctx, sh.Token, "wrong-pass"); !errors.Is(err, ErrGone) {
+		t.Fatalf("revoked VerifyPasscode: expected ErrGone, got %v", err)
 	}
 }
 
@@ -589,5 +609,72 @@ func TestCreateDefaultsAndListWithUserFilters(t *testing.T) {
 	// GetByID enforces ownership.
 	if _, err := env.svc.GetByID(env.ctx, env.bob.ID, active.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("non-owner GetByID: expected ErrNotFound, got %v", err)
+	}
+}
+
+func TestSymlinkedTargetMarkedBrokenAndForbidden(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeFile(t, env.owner.ID, "real.txt", "real")
+	env.writeFile(t, env.owner.ID, "target.txt", "orig")
+
+	sh, err := env.svc.Create(env.ctx, CreateRequest{
+		OwnerID:       env.owner.ID,
+		TargetRelPath: "target.txt",
+		Mode:          ModeToken,
+		Permission:    PermViewer,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+
+	userDir, err := env.store.UserDir(env.owner.ID)
+	if err != nil {
+		t.Fatalf("user dir: %v", err)
+	}
+	env.removeFile(t, env.owner.ID, "target.txt")
+	if err := os.Symlink(filepath.Join(userDir, "real.txt"), filepath.Join(userDir, "target.txt")); err != nil {
+		t.Skipf("symlink creation not permitted in this environment: %v", err)
+	}
+
+	list, err := env.svc.ListByOwner(env.ctx, env.owner.ID)
+	if err != nil {
+		t.Fatalf("ListByOwner should mark symlinked share broken instead of failing: %v", err)
+	}
+	if len(list) != 1 || !list[0].Broken || list[0].Trashed {
+		t.Fatalf("expected Broken=true Trashed=false, got %+v", list)
+	}
+
+	if _, status, err := env.svc.ResolveAccess(env.ctx, sh.Token, nil, "", ""); status != http.StatusForbidden || !errors.Is(err, ErrForbidden) {
+		t.Fatalf("symlinked target ResolveAccess: expected 403 ErrForbidden, got status=%d err=%v", status, err)
+	}
+}
+
+func TestInvalidPathTargetMarkedBrokenAndForbidden(t *testing.T) {
+	env := newTestEnv(t)
+	env.writeFile(t, env.owner.ID, "dir/file.txt", "data")
+
+	sh, err := env.svc.Create(env.ctx, CreateRequest{
+		OwnerID:       env.owner.ID,
+		TargetRelPath: "dir/file.txt",
+		Mode:          ModeToken,
+		Permission:    PermViewer,
+	})
+	if err != nil {
+		t.Fatalf("create share: %v", err)
+	}
+
+	env.removeFile(t, env.owner.ID, "dir")
+	env.writeFile(t, env.owner.ID, "dir", "not a directory")
+
+	list, err := env.svc.ListByOwner(env.ctx, env.owner.ID)
+	if err != nil {
+		t.Fatalf("ListByOwner should mark invalid-path share broken instead of failing: %v", err)
+	}
+	if len(list) != 1 || !list[0].Broken || list[0].Trashed {
+		t.Fatalf("expected Broken=true Trashed=false, got %+v", list)
+	}
+
+	if _, status, err := env.svc.ResolveAccess(env.ctx, sh.Token, nil, "", ""); status != http.StatusForbidden || !errors.Is(err, ErrForbidden) {
+		t.Fatalf("invalid-path target ResolveAccess: expected 403 ErrForbidden, got status=%d err=%v", status, err)
 	}
 }
