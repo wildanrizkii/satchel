@@ -1,0 +1,242 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+const schemaV1 = `
+CREATE TABLE IF NOT EXISTS users (
+	id TEXT PRIMARY KEY,
+	username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+	display_name TEXT NOT NULL,
+	role TEXT NOT NULL CHECK(role IN ('admin','user')),
+	password_kdf TEXT NOT NULL,
+	password_salt TEXT NOT NULL,
+	password_hash TEXT NOT NULL,
+	quota_bytes INTEGER,
+	used_bytes INTEGER NOT NULL DEFAULT 0,
+	disabled INTEGER NOT NULL DEFAULT 0,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+	token_hash TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	ip TEXT NOT NULL,
+	user_agent TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL,
+	last_seen_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS shares (
+	id TEXT PRIMARY KEY,
+	token TEXT NOT NULL UNIQUE,
+	owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	target_rel_path TEXT NOT NULL,
+	target_kind TEXT NOT NULL CHECK(target_kind IN ('file','dir')),
+	mode TEXT NOT NULL CHECK(mode IN ('token','users')),
+	permission TEXT NOT NULL CHECK(permission IN ('viewer','uploader','editor')),
+	passcode_hash TEXT,
+	expires_at TEXT,
+	max_downloads INTEGER,
+	download_count INTEGER NOT NULL DEFAULT 0,
+	max_upload_bytes INTEGER,
+	max_file_size_bytes INTEGER,
+	uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+	revoked_at TEXT,
+	label TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS share_users (
+	share_id TEXT NOT NULL REFERENCES shares(id) ON DELETE CASCADE,
+	user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	permission_override TEXT CHECK(permission_override IS NULL OR permission_override IN ('viewer','uploader','editor')),
+	PRIMARY KEY (share_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS upload_sessions (
+	id TEXT PRIMARY KEY,
+	owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	share_id TEXT REFERENCES shares(id) ON DELETE SET NULL,
+	dest_rel_path TEXT NOT NULL,
+	filename TEXT NOT NULL,
+	total_size INTEGER NOT NULL,
+	chunk_size INTEGER NOT NULL,
+	total_chunks INTEGER NOT NULL,
+	received_chunks TEXT NOT NULL DEFAULT '[]',
+	expected_sha256 TEXT,
+	created_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+	created_at TEXT NOT NULL,
+	expires_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS trash_items (
+	id TEXT PRIMARY KEY,
+	owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+	original_rel_path TEXT NOT NULL,
+	original_name TEXT NOT NULL,
+	kind TEXT NOT NULL CHECK(kind IN ('file','dir')),
+	size_bytes INTEGER NOT NULL DEFAULT 0,
+	deleted_by_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+	deleted_at TEXT NOT NULL,
+	purge_after TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	time TEXT NOT NULL,
+	actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+	share_id TEXT REFERENCES shares(id) ON DELETE SET NULL,
+	action TEXT NOT NULL,
+	status TEXT NOT NULL CHECK(status IN ('ok','fail','warn')),
+	ip TEXT NOT NULL,
+	target_path TEXT NOT NULL DEFAULT '',
+	details TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_shares_owner_id ON shares(owner_id);
+CREATE INDEX IF NOT EXISTS idx_share_users_user_id ON share_users(user_id);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_expires_at ON upload_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_upload_sessions_owner_id ON upload_sessions(owner_id);
+CREATE INDEX IF NOT EXISTS idx_trash_items_owner_id ON trash_items(owner_id);
+CREATE INDEX IF NOT EXISTS idx_trash_items_purge_after ON trash_items(purge_after);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_time ON audit_logs(time DESC);
+`
+
+type DB struct {
+	sql     *sql.DB
+	dataDir string
+}
+
+func Open(dataDir string) (*DB, error) {
+	dirs := []string{
+		dataDir,
+		filepath.Join(dataDir, "files", "users"),
+		filepath.Join(dataDir, "uploads"),
+		filepath.Join(dataDir, "trash"),
+	}
+	for _, dir := range dirs {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			return nil, fmt.Errorf("create directory %s: %w", dir, err)
+		}
+	}
+
+	dbPath := filepath.Join(dataDir, "satchel.db")
+	sqlDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite database: %w", err)
+	}
+
+	// Pin to a single connection so PRAGMAs stay active and SQLite writes serialize cleanly.
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
+
+	pragmas := []string{
+		"PRAGMA journal_mode = WAL",
+		"PRAGMA busy_timeout = 5000",
+		"PRAGMA foreign_keys = ON",
+	}
+	for _, p := range pragmas {
+		if _, err := sqlDB.Exec(p); err != nil {
+			sqlDB.Close()
+			return nil, fmt.Errorf("apply %s: %w", p, err)
+		}
+	}
+
+	if err := migrate(sqlDB); err != nil {
+		sqlDB.Close()
+		return nil, err
+	}
+
+	return &DB{sql: sqlDB, dataDir: dataDir}, nil
+}
+
+func migrate(sqlDB *sql.DB) error {
+	var version int
+	if err := sqlDB.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return fmt.Errorf("read user_version: %w", err)
+	}
+	if version >= 1 {
+		return nil
+	}
+
+	tx, err := sqlDB.Begin()
+	if err != nil {
+		return fmt.Errorf("begin schema migration: %w", err)
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(schemaV1); err != nil {
+		return fmt.Errorf("apply schema v1: %w", err)
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339)
+	defaults := [][2]string{
+		{"trash_retention_days", "30"},
+		{"default_quota_bytes", "-1"},
+		{"registration_disabled", "1"},
+	}
+	for _, kv := range defaults {
+		if _, err := tx.Exec(
+			`INSERT OR IGNORE INTO settings (key, value, updated_at) VALUES (?, ?, ?)`,
+			kv[0], kv[1], now,
+		); err != nil {
+			return fmt.Errorf("seed setting %s: %w", kv[0], err)
+		}
+	}
+
+	if _, err := tx.Exec("PRAGMA user_version = 1"); err != nil {
+		return fmt.Errorf("set user_version: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit schema migration: %w", err)
+	}
+	return nil
+}
+
+func (d *DB) SQL() *sql.DB {
+	return d.sql
+}
+
+func (d *DB) DataDir() string {
+	return d.dataDir
+}
+
+func (d *DB) Close() error {
+	return d.sql.Close()
+}
+
+func (d *DB) Exec(query string, args ...any) (sql.Result, error) {
+	return d.sql.Exec(query, args...)
+}
+
+func (d *DB) Query(query string, args ...any) (*sql.Rows, error) {
+	return d.sql.Query(query, args...)
+}
+
+func (d *DB) QueryRow(query string, args ...any) *sql.Row {
+	return d.sql.QueryRow(query, args...)
+}
+
+func (d *DB) BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error) {
+	return d.sql.BeginTx(ctx, opts)
+}
