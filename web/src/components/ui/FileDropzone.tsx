@@ -24,6 +24,12 @@ import {
 } from "motion/react";
 import type { HTMLMotionProps, TargetAndTransition, Transition } from "motion/react";
 import { motionTokens } from "../../lib/motionTokens";
+import {
+  getDroppedWebkitEntries,
+  readDroppedWebkitEntries,
+  readFileEntry,
+  type DroppedTree,
+} from "../../lib/folderUpload";
 import { Button } from "./Button";
 import styles from "./file-dropzone.module.css";
 
@@ -52,6 +58,8 @@ export type FileDropzoneProps = {
   multiple?: boolean;
   maxFiles?: number;
   onFilesChange?: (files: File[]) => void;
+  /** Called instead of `onUpload` when a dropped selection includes one or more folders. */
+  onDropEntries?: (treePromise: Promise<DroppedTree>) => void;
   label?: string;
   description?: string;
   /** Rows present at mount, such as files uploaded earlier. They render in place without an entrance. */
@@ -486,6 +494,7 @@ export function FileDropzone({
   multiple = true,
   maxFiles = 5,
   onFilesChange,
+  onDropEntries,
   label = "Add files",
   description = "Drop files here or choose from your device",
   defaultItems,
@@ -859,7 +868,30 @@ export function FileDropzone({
           event.preventDefault();
           dragDepth.current = 0;
           setDragging(false);
-          if (event.dataTransfer.files.length) addFiles(event.dataTransfer.files);
+          const dt = event.dataTransfer;
+          if (!dt) return;
+          const entries = getDroppedWebkitEntries(dt);
+          if (entries.some((entry) => entry.isDirectory)) {
+            if (onDropEntries) {
+              onDropEntries(readDroppedWebkitEntries(entries));
+              return;
+            }
+            const fileEntries = entries.filter((entry) => entry.isFile);
+            if (fileEntries.length > 0) {
+              void Promise.all(fileEntries.map(readFileEntry))
+                .then((files) => {
+                  addFiles(files);
+                  setError("Folders cannot be uploaded here.");
+                })
+                .catch(() => {
+                  setError("Folders cannot be uploaded here.");
+                });
+            } else {
+              setError("Folders cannot be uploaded here.");
+            }
+            return;
+          }
+          if (dt.files.length) addFiles(dt.files);
         }}
       >
         <svg className={styles.edge} aria-hidden="true">

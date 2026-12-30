@@ -5,6 +5,11 @@ export interface RelativeUploadFile {
   relDir: string;
 }
 
+export interface DroppedTree {
+  files: RelativeUploadFile[];
+  dirs: string[];
+}
+
 function joinDir(base: string, sub: string): string {
   const b = base.replace(/^\/+|\/+$/g, "");
   const s = sub.replace(/^\/+|\/+$/g, "");
@@ -25,7 +30,7 @@ export function extractInputFolderFiles(files: FileList | File[]): RelativeUploa
   return result;
 }
 
-interface WebkitEntry {
+export interface WebkitEntry {
   isFile: boolean;
   isDirectory: boolean;
   name: string;
@@ -52,7 +57,7 @@ function readAllEntries(reader: NonNullable<WebkitEntry["createReader"]> extends
   });
 }
 
-function readFileEntry(entry: WebkitEntry): Promise<File> {
+export function readFileEntry(entry: WebkitEntry): Promise<File> {
   return new Promise((resolve, reject) => {
     if (!entry.file) {
       reject(new Error(`Tidak dapat membaca file ${entry.name}`));
@@ -62,25 +67,28 @@ function readFileEntry(entry: WebkitEntry): Promise<File> {
   });
 }
 
-async function traverseEntry(entry: WebkitEntry, prefix: string, out: RelativeUploadFile[]) {
+async function traverseEntry(entry: WebkitEntry, prefix: string, out: DroppedTree) {
   if (entry.isFile) {
     const file = await readFileEntry(entry);
-    out.push({ file, relDir: prefix });
+    out.files.push({ file, relDir: prefix });
     return;
   }
-  if (entry.isDirectory && entry.createReader) {
+  if (entry.isDirectory) {
     const nextDir = prefix ? `${prefix}/${entry.name}` : entry.name;
-    const reader = entry.createReader();
-    const children = await readAllEntries(reader);
-    for (const child of children) {
-      await traverseEntry(child, nextDir, out);
+    out.dirs.push(nextDir);
+    if (entry.createReader) {
+      const reader = entry.createReader();
+      const children = await readAllEntries(reader);
+      for (const child of children) {
+        await traverseEntry(child, nextDir, out);
+      }
     }
   }
 }
 
-export async function extractDroppedItems(dataTransfer: DataTransfer): Promise<RelativeUploadFile[]> {
+export function getDroppedWebkitEntries(dataTransfer: DataTransfer): WebkitEntry[] {
   const items = Array.from(dataTransfer.items ?? []);
-  const webkitEntries = items
+  return items
     .map(
       (item) =>
         (
@@ -90,16 +98,31 @@ export async function extractDroppedItems(dataTransfer: DataTransfer): Promise<R
         ).webkitGetAsEntry?.() as WebkitEntry | null | undefined,
     )
     .filter((entry): entry is WebkitEntry => Boolean(entry));
+}
 
+export async function readDroppedWebkitEntries(entries: WebkitEntry[]): Promise<DroppedTree> {
+  const out: DroppedTree = { files: [], dirs: [] };
+  for (const entry of entries) {
+    await traverseEntry(entry, "", out);
+  }
+  return out;
+}
+
+export async function extractDroppedTree(dataTransfer: DataTransfer): Promise<DroppedTree> {
+  const webkitEntries = getDroppedWebkitEntries(dataTransfer);
   if (webkitEntries.length > 0) {
-    const out: RelativeUploadFile[] = [];
-    for (const entry of webkitEntries) {
-      await traverseEntry(entry, "", out);
-    }
-    return out;
+    return readDroppedWebkitEntries(webkitEntries);
   }
 
-  return Array.from(dataTransfer.files ?? []).map((file) => ({ file, relDir: "" }));
+  return {
+    files: Array.from(dataTransfer.files ?? []).map((file) => ({ file, relDir: "" })),
+    dirs: [],
+  };
+}
+
+export async function extractDroppedItems(dataTransfer: DataTransfer): Promise<RelativeUploadFile[]> {
+  const tree = await extractDroppedTree(dataTransfer);
+  return tree.files;
 }
 
 export async function createFoldersAndEnqueue(
@@ -107,16 +130,22 @@ export async function createFoldersAndEnqueue(
   baseDestDir: string,
   mkdir: (parentPath: string, name: string) => Promise<unknown>,
   enqueue: (files: File[], destRelPath: string) => void,
+  extraDirs: string[] = [],
 ) {
   const uniqueDirs = new Set<string>();
-  for (const item of items) {
-    if (!item.relDir) continue;
-    const parts = item.relDir.split("/").filter(Boolean);
+  const addDirPath = (rawDir: string) => {
+    const parts = rawDir.split("/").filter(Boolean);
     let acc = "";
     for (const part of parts) {
       acc = acc ? `${acc}/${part}` : part;
       uniqueDirs.add(acc);
     }
+  };
+  for (const dir of extraDirs) {
+    if (dir) addDirPath(dir);
+  }
+  for (const item of items) {
+    if (item.relDir) addDirPath(item.relDir);
   }
 
   const sortedDirs = [...uniqueDirs].sort((a, b) => a.split("/").length - b.split("/").length);

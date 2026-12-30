@@ -37,6 +37,7 @@ import {
 import { toast } from "sonner";
 import { ApiError, api } from "../../lib/api";
 import { getEntryIcon } from "../../lib/fileIcons";
+import { createFoldersAndEnqueue, extractDroppedTree } from "../../lib/folderUpload";
 import { formatBytes, formatDate, formatDateTime } from "../../lib/format";
 import type { ThemeMode } from "../../lib/theme";
 import { UploadQueue, type UploadTask } from "../../lib/uploader";
@@ -399,12 +400,12 @@ function DropBoxView({
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
   }, [hasActiveUploads]);
 
-  const enqueueFiles = (files: FileList | File[]) => {
+  const enqueueFiles = (files: FileList | File[], destRelPath = "") => {
     if (files.length === 0) return;
     queueRef.current?.enqueue(files, {
       kind: "share",
       token: share.token,
-      destRelPath: "",
+      destRelPath,
     });
   };
 
@@ -464,9 +465,29 @@ function DropBoxView({
     event.preventDefault();
     dragDepthRef.current = 0;
     setIsDragging(false);
-    if (!capReached && event.dataTransfer.files.length > 0) {
-      enqueueFiles(event.dataTransfer.files);
-    }
+    if (capReached) return;
+    void extractDroppedTree(event.dataTransfer)
+      .then((tree) => {
+        if (tree.files.length === 0 && tree.dirs.length === 0) return;
+        const hasDirs = tree.dirs.length > 0 || tree.files.some((i) => i.relDir.length > 0);
+        if (!hasDirs) {
+          enqueueFiles(
+            tree.files.map((i) => i.file),
+            "",
+          );
+          return;
+        }
+        return createFoldersAndEnqueue(
+          tree.files,
+          "",
+          (parent, name) => api.shareMkdir(share.token, parent, name),
+          (batch, dest) => enqueueFiles(batch, dest),
+          tree.dirs,
+        );
+      })
+      .catch((err) => {
+        toast.error(err instanceof Error ? err.message : "Gagal mengunggah folder.");
+      });
   };
 
   return (
@@ -1336,12 +1357,12 @@ function FolderShareBrowser({
   const allSelected = entries.length > 0 && selectedPaths.size === entries.length;
   const crumbs = splitShareBreadcrumbs(rootLabel, currentPath);
 
-  const enqueueUploads = (files: FileList | File[]) => {
+  const enqueueUploads = (files: FileList | File[], destRelPath = currentPath) => {
     if (!isEditor || files.length === 0) return;
     queueRef.current?.enqueue(files, {
       kind: "share",
       token: share.token,
-      destRelPath: currentPath,
+      destRelPath,
     });
   };
 
@@ -1428,9 +1449,30 @@ function FolderShareBrowser({
     event.preventDefault();
     dragDepthRef.current = 0;
     setIsDragging(false);
-    if (event.dataTransfer.files.length > 0) {
-      enqueueUploads(event.dataTransfer.files);
-    }
+    void extractDroppedTree(event.dataTransfer)
+      .then((tree) => {
+        if (tree.files.length === 0 && tree.dirs.length === 0) return;
+        const hasDirs = tree.dirs.length > 0 || tree.files.some((i) => i.relDir.length > 0);
+        if (!hasDirs) {
+          enqueueUploads(
+            tree.files.map((i) => i.file),
+            currentPath,
+          );
+          return;
+        }
+        return createFoldersAndEnqueue(
+          tree.files,
+          currentPath,
+          (parent, name) => api.shareMkdir(share.token, parent, name),
+          (batch, dest) => enqueueUploads(batch, dest),
+          tree.dirs,
+        ).then(() => {
+          void queryClient.invalidateQueries({ queryKey: ["share-files", share.token] });
+        });
+      })
+      .catch((err) => {
+        toast.error(err instanceof Error ? err.message : "Gagal mengunggah folder.");
+      });
   };
 
   const currentFolderName = currentPath

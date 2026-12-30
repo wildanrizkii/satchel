@@ -1,8 +1,10 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, RotateCcw, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { api } from "../../lib/api";
 import { getEntryIcon } from "../../lib/fileIcons";
+import { createFoldersAndEnqueue, type DroppedTree } from "../../lib/folderUpload";
 import { formatBytes } from "../../lib/format";
 import { uploadFileChunked, type UploadTask } from "../../lib/uploader";
 import { Button } from "../ui/Button";
@@ -27,6 +29,7 @@ export function UploadFilesModal({
   onOpenChange,
   defaultDestination = "",
   tasks,
+  onEnqueueFiles,
   onRetry,
   onCancel,
   onClearFinished,
@@ -84,6 +87,34 @@ export function UploadFilesModal({
     [queryClient],
   );
 
+  const handleDropEntries = useCallback(
+    async (treePromise: Promise<DroppedTree>) => {
+      try {
+        const tree = await treePromise;
+        if (tree.files.length === 0 && tree.dirs.length === 0) return;
+        const destRelPath = destinationRef.current;
+        await createFoldersAndEnqueue(
+          tree.files,
+          destRelPath,
+          (parent, name) => api.mkdir(parent, name),
+          (batch, dest) => onEnqueueFiles(batch, dest),
+          tree.dirs,
+        );
+        void queryClient.invalidateQueries({ queryKey: ["files"] });
+        if (tree.files.length === 0 && tree.dirs.length > 0) {
+          toast.success(
+            tree.dirs.length === 1
+              ? `Folder "${tree.dirs[0]}" created.`
+              : `${tree.dirs.length} folders created.`,
+          );
+        }
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "Failed to upload folder.");
+      }
+    },
+    [onEnqueueFiles, queryClient],
+  );
+
   const destinationLabel = destination ? `All Files / ${destination}` : "All Files (Root)";
   const totalTaskBytes = tasks.reduce((acc, t) => acc + t.file.size, 0);
   const hasFinished = tasks.some(
@@ -113,10 +144,11 @@ export function UploadFilesModal({
             maxFiles={20}
             compactAt={2}
             label="Add files"
-            description="Drop files here, paste from clipboard, or choose from your device"
+            description="Drop files or folders here, paste from clipboard, or choose from your device"
             dropLabel="Drop to upload"
             note={`Uploading to ${destinationLabel} · Up to 20 files`}
             onUpload={handleUpload}
+            onDropEntries={handleDropEntries}
           />
 
           {tasks.length > 0 && (

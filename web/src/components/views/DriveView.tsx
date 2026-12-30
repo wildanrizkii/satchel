@@ -32,7 +32,7 @@ import {
 } from "react";
 import { toast } from "sonner";
 import { api } from "../../lib/api";
-import { createFoldersAndEnqueue, extractDroppedItems } from "../../lib/folderUpload";
+import { createFoldersAndEnqueue, extractDroppedTree } from "../../lib/folderUpload";
 import { formatBytes, formatDate } from "../../lib/format";
 import { cn } from "../../lib/utils";
 import type { FileEntry, SortDirection, SortField, User } from "../../types";
@@ -461,22 +461,23 @@ export function DriveView({
     event.preventDefault();
     dragDepthRef.current = 0;
     setIsDragging(false);
-    void extractDroppedItems(event.dataTransfer)
-      .then((items) => {
-        if (items.length === 0) return;
-        const hasDirs = items.some((i) => i.relDir.length > 0);
+    void extractDroppedTree(event.dataTransfer)
+      .then((tree) => {
+        if (tree.files.length === 0 && tree.dirs.length === 0) return;
+        const hasDirs = tree.dirs.length > 0 || tree.files.some((i) => i.relDir.length > 0);
         if (!hasDirs) {
           onUploadFiles(
-            items.map((i) => i.file),
+            tree.files.map((i) => i.file),
             currentPath,
           );
           return;
         }
         return createFoldersAndEnqueue(
-          items,
+          tree.files,
           currentPath,
           (parent, name) => api.mkdir(parent, name),
           (files, dest) => onUploadFiles(files, dest),
+          tree.dirs,
         ).then(() => {
           void queryClient.invalidateQueries({ queryKey: ["files"] });
         });
