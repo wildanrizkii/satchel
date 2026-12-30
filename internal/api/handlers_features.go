@@ -28,7 +28,7 @@ import (
 const (
 	thumbMaxEdge       = 240
 	thumbMaxSourceSize = 25 * 1024 * 1024
-	thumbMaxDimension  = 10000
+	thumbMaxDimension  = 8000
 	recentMaxPerUser   = 50
 	maxHashFileSize    = 2 * 1024 * 1024 * 1024
 	maxHashCacheItems  = 1024
@@ -361,6 +361,11 @@ func (s *server) handleFilesThumb(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal server error")
 		return
 	}
+
+	if !acquireSem(r.Context(), s.thumbSem) {
+		return
+	}
+	defer releaseSem(s.thumbSem)
 
 	src, _, err := image.Decode(f)
 	if err != nil {

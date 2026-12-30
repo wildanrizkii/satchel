@@ -59,6 +59,8 @@ type server struct {
 	shareRL   *auth.RateLimiter
 	shareIPRL *auth.RateLimiter
 	uploadRL  *auth.RateLimiter
+	uploadSem chan struct{}
+	thumbSem  chan struct{}
 	dlResume  *downloadResumeStore
 	storage   *storage.Manager
 	shares    *shares.Service
@@ -92,6 +94,8 @@ func NewHandler(d Deps) http.Handler {
 		shareRL:   shareRL,
 		shareIPRL: auth.NewRateLimiter(100, 15*time.Minute),
 		uploadRL:  uploadRL,
+		uploadSem: make(chan struct{}, 2),
+		thumbSem:  make(chan struct{}, 1),
 		dlResume:  newDownloadResumeStore(),
 		storage:   d.Storage,
 		shares:   d.Shares,
@@ -331,6 +335,19 @@ func extendDeadlines(w http.ResponseWriter, read, write bool) {
 	if write {
 		_ = rc.SetWriteDeadline(deadline)
 	}
+}
+
+func acquireSem(ctx context.Context, sem chan struct{}) bool {
+	select {
+	case sem <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func releaseSem(sem chan struct{}) {
+	<-sem
 }
 
 type optional[T any] struct {

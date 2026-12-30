@@ -5,7 +5,7 @@ export const DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024;
 const MAX_CHUNK_RETRIES = 3;
 const MAX_RATE_LIMIT_RETRIES = 6;
 const MAX_RETRY_WAIT_MS = 65_000;
-const DEFAULT_CONCURRENCY = 2;
+const DEFAULT_CONCURRENCY = 1;
 
 export type UploadStatus =
   | "queued"

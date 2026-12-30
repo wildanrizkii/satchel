@@ -519,6 +519,11 @@ func (s *server) handleUploadsPutChunk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !acquireSem(r.Context(), s.uploadSem) {
+		return
+	}
+	defer releaseSem(s.uploadSem)
+
 	extendDeadlines(w, true, true)
 	r.Body = http.MaxBytesReader(w, r.Body, sess.ChunkSize+1024)
 	written, err := s.storage.WriteChunk(r.Context(), id, index, r.Body)
@@ -547,6 +552,11 @@ func (s *server) handleUploadsComplete(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
+
+	if !acquireSem(r.Context(), s.uploadSem) {
+		return
+	}
+	defer releaseSem(s.uploadSem)
 
 	extendDeadlines(w, false, true)
 	finalRel, size, err := s.storage.CompleteUpload(r.Context(), id)

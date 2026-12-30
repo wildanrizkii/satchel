@@ -10,9 +10,11 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log"
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,6 +25,7 @@ import (
 const (
 	DefaultChunkSize     int64 = 8 * 1024 * 1024
 	MaxChunkSize         int64 = 64 * 1024 * 1024
+	uploadPartFilename         = "payload.part"
 	uploadSessionTTL           = 24 * time.Hour
 	idleUploadSessionTTL       = 30 * time.Minute
 )
@@ -86,6 +89,14 @@ func (m *Manager) lockOwnerQuota(ownerID string) func() {
 	return m.lockOwnerKey("quota", ownerID)
 }
 
+func (m *Manager) lockUpload(uploadID string) func() {
+	return m.lockOwnerKey("upload", uploadID)
+}
+
+func (m *Manager) lockChunk(uploadID string, index int) func() {
+	return m.lockOwnerKey("chunk", uploadID+"\x00"+strconv.Itoa(index))
+}
+
 func (m *Manager) lockOwnerKey(scope, ownerID string) func() {
 	key := scope + "\x00" + filepath.Clean(m.dataDir) + "\x00" + ownerID
 	ownerRenameLocksMu.Lock()
@@ -115,6 +126,30 @@ func (m *Manager) uploadsDir() string {
 
 func (m *Manager) uploadSessionDir(uploadID string) string {
 	return filepath.Join(m.uploadsDir(), uploadID)
+}
+
+func (m *Manager) uploadPartPath(uploadID string) string {
+	return filepath.Join(m.uploadSessionDir(uploadID), uploadPartFilename)
+}
+
+func syncDir(dirPath string) error {
+	// NTFS directory handles opened via os.Open do not support fsync on Windows.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	d, err := os.Open(dirPath)
+	if err != nil {
+		return fmt.Errorf("open dir for sync: %w", err)
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return fmt.Errorf("sync dir: %w", syncErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close dir after sync: %w", closeErr)
+	}
+	return nil
 }
 
 func (m *Manager) InitUpload(ctx context.Context, req UploadInitRequest) (UploadSession, error) {
@@ -282,9 +317,32 @@ func (m *Manager) InitUpload(ctx context.Context, req UploadInitRequest) (Upload
 		_, _ = m.db.SQL().ExecContext(context.Background(), `DELETE FROM upload_sessions WHERE id = ?`, uploadID)
 		return UploadSession{}, err
 	}
-	if err := os.Mkdir(m.uploadSessionDir(uploadID), 0o750); err != nil {
+	sessionDir := m.uploadSessionDir(uploadID)
+	if err := os.Mkdir(sessionDir, 0o750); err != nil {
 		_, _ = m.db.SQL().ExecContext(context.Background(), `DELETE FROM upload_sessions WHERE id = ?`, uploadID)
 		return UploadSession{}, fmt.Errorf("create upload session dir: %w", err)
+	}
+	partPath := m.uploadPartPath(uploadID)
+	partFile, err := os.OpenFile(partPath, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o640)
+	if err != nil {
+		_ = os.RemoveAll(sessionDir)
+		_, _ = m.db.SQL().ExecContext(context.Background(), `DELETE FROM upload_sessions WHERE id = ?`, uploadID)
+		return UploadSession{}, fmt.Errorf("create upload staging file: %w", err)
+	}
+	syncErr := partFile.Sync()
+	closeErr := partFile.Close()
+	if syncErr != nil || closeErr != nil {
+		_ = os.RemoveAll(sessionDir)
+		_, _ = m.db.SQL().ExecContext(context.Background(), `DELETE FROM upload_sessions WHERE id = ?`, uploadID)
+		if syncErr != nil {
+			return UploadSession{}, fmt.Errorf("sync upload staging file: %w", syncErr)
+		}
+		return UploadSession{}, fmt.Errorf("close upload staging file: %w", closeErr)
+	}
+	if err := syncDir(sessionDir); err != nil {
+		_ = os.RemoveAll(sessionDir)
+		_, _ = m.db.SQL().ExecContext(context.Background(), `DELETE FROM upload_sessions WHERE id = ?`, uploadID)
+		return UploadSession{}, err
 	}
 
 	return UploadSession{
@@ -340,35 +398,53 @@ func (m *Manager) WriteChunk(ctx context.Context, uploadID string, index int, r 
 		return 0, err
 	}
 
-	tmp, err := os.CreateTemp(sessionDir, fmt.Sprintf(".chunk-%d-*.tmp", index))
-	if err != nil {
-		return 0, fmt.Errorf("create chunk temp file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	renamed := false
-	defer func() {
-		if !renamed {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	unlockChunk := m.lockChunk(uploadID, index)
+	defer unlockChunk()
 
-	written, copyErr := io.Copy(tmp, io.LimitReader(r, expectedSize+1))
-	closeErr := tmp.Close()
+	partPath := m.uploadPartPath(uploadID)
+	f, err := openRegularFileReadWrite(partPath, os.O_WRONLY)
+	if err != nil {
+		return 0, fmt.Errorf("open upload staging file: %w", err)
+	}
+
+	ow := io.NewOffsetWriter(f, int64(index)*rec.ChunkSize)
+	written, copyErr := io.Copy(ow, io.LimitReader(r, expectedSize))
+	var extra [1]byte
+	nExtra := 0
+	var extraErr error
+	if copyErr == nil && written == expectedSize {
+		nExtra, extraErr = r.Read(extra[:])
+	}
 	if copyErr != nil {
+		_ = f.Close()
+		_ = m.invalidateReceivedChunk(ctx, uploadID, index)
 		return 0, fmt.Errorf("stream chunk %d: %w", index, copyErr)
 	}
-	if closeErr != nil {
-		return 0, fmt.Errorf("close chunk %d: %w", index, closeErr)
-	}
 	if written != expectedSize {
+		_ = f.Close()
+		_ = m.invalidateReceivedChunk(ctx, uploadID, index)
 		return 0, fmt.Errorf("%w: chunk %d size %d does not match expected %d", ErrInvalidChunk, index, written, expectedSize)
 	}
-
-	chunkPath := filepath.Join(sessionDir, fmt.Sprintf("chunk-%d", index))
-	if err := os.Rename(tmpPath, chunkPath); err != nil {
-		return 0, fmt.Errorf("commit chunk %d file: %w", index, err)
+	if nExtra > 0 {
+		_ = f.Close()
+		_ = m.invalidateReceivedChunk(ctx, uploadID, index)
+		return 0, fmt.Errorf("%w: chunk %d exceeds expected size %d", ErrInvalidChunk, index, expectedSize)
 	}
-	renamed = true
+	if extraErr != nil && !errors.Is(extraErr, io.EOF) {
+		_ = f.Close()
+		_ = m.invalidateReceivedChunk(ctx, uploadID, index)
+		return 0, fmt.Errorf("stream chunk %d trailing check: %w", index, extraErr)
+	}
+
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = m.invalidateReceivedChunk(ctx, uploadID, index)
+		return 0, fmt.Errorf("sync chunk %d: %w", index, err)
+	}
+	if err := f.Close(); err != nil {
+		_ = m.invalidateReceivedChunk(ctx, uploadID, index)
+		return 0, fmt.Errorf("close chunk %d: %w", index, err)
+	}
 
 	err = m.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var rawChunks, expiresAt string
@@ -406,9 +482,6 @@ func (m *Manager) WriteChunk(ctx context.Context, uploadID string, index int, r 
 		return nil
 	})
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			_ = os.Remove(chunkPath)
-		}
 		return 0, err
 	}
 	return written, nil
@@ -418,6 +491,12 @@ func (m *Manager) CompleteUpload(ctx context.Context, uploadID string) (string, 
 	if err := ctx.Err(); err != nil {
 		return "", 0, err
 	}
+	if err := ValidateEntryName(uploadID); err != nil {
+		return "", 0, fmt.Errorf("%w: invalid upload id", ErrInvalidPath)
+	}
+	unlockUpload := m.lockUpload(uploadID)
+	defer unlockUpload()
+
 	rec, err := m.loadActiveUploadSession(ctx, uploadID)
 	if err != nil {
 		return "", 0, err
@@ -435,12 +514,47 @@ func (m *Manager) CompleteUpload(ctx context.Context, uploadID string) (string, 
 	}
 
 	sessionDir := m.uploadSessionDir(uploadID)
-	if rec.TotalChunks > 0 {
-		if err := assertRealDir(m.uploadsDir()); err != nil {
-			return "", 0, err
-		}
-		if err := assertRealDir(sessionDir); err != nil {
-			return "", 0, err
+	if err := assertRealDir(m.uploadsDir()); err != nil {
+		return "", 0, err
+	}
+	if err := assertRealDir(sessionDir); err != nil {
+		return "", 0, err
+	}
+
+	partPath := m.uploadPartPath(uploadID)
+	partFile, err := openRegularFileReadWrite(partPath, os.O_RDONLY)
+	if err != nil {
+		return "", 0, err
+	}
+	partInfo, err := partFile.Stat()
+	if err != nil {
+		_ = partFile.Close()
+		return "", 0, fmt.Errorf("stat upload staging file: %w", err)
+	}
+	if partInfo.Size() != rec.TotalSize {
+		_ = partFile.Close()
+		return "", 0, fmt.Errorf("%w: staged size %d does not match expected %d", ErrInvalidChunk, partInfo.Size(), rec.TotalSize)
+	}
+
+	hasher := sha256.New()
+	written, copyErr := io.Copy(hasher, io.LimitReader(partFile, rec.TotalSize+1))
+	closeErr := partFile.Close()
+	if copyErr != nil {
+		return "", 0, fmt.Errorf("verify upload staging file: %w", copyErr)
+	}
+	if closeErr != nil {
+		return "", 0, fmt.Errorf("close upload staging file: %w", closeErr)
+	}
+	if written != rec.TotalSize {
+		return "", 0, fmt.Errorf("%w: staged size %d does not match expected %d", ErrInvalidChunk, written, rec.TotalSize)
+	}
+	if rec.ExpectedSHA256 != "" {
+		gotHex := hex.EncodeToString(hasher.Sum(nil))
+		if !strings.EqualFold(gotHex, rec.ExpectedSHA256) {
+			// Delete the session and staging file immediately so callers cannot replay /complete to re-hash large files.
+			_, _ = m.db.SQL().ExecContext(context.Background(), `DELETE FROM upload_sessions WHERE id = ?`, uploadID)
+			_ = m.removeUploadDirSafe(uploadID)
+			return "", 0, fmt.Errorf("%w: expected %s, got %s", ErrChecksumMismatch, strings.ToLower(rec.ExpectedSHA256), gotHex)
 		}
 	}
 
@@ -458,61 +572,14 @@ func (m *Manager) CompleteUpload(ctx context.Context, uploadID string) (string, 
 		return "", 0, fmt.Errorf("%w: destination is not a directory", ErrInvalidPath)
 	}
 
-	suffix, err := randomHex(8)
-	if err != nil {
-		return "", 0, err
-	}
-	tmpRel := joinRel(destRel, ".satchel-upload-"+suffix+".tmp")
-	tmpFile, err := root.OpenFile(toOSPath(tmpRel), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-	if err != nil {
-		return "", 0, mapRootErr(err)
-	}
-	cleanupRel := tmpRel
+	var finalRel string
+	cleanupRel := ""
 	defer func() {
 		if cleanupRel != "" {
 			_ = root.Remove(toOSPath(cleanupRel))
 		}
 	}()
 
-	hasher := sha256.New()
-	mw := io.MultiWriter(tmpFile, hasher)
-	var written int64
-	for i := 0; i < rec.TotalChunks; i++ {
-		if err := ctx.Err(); err != nil {
-			_ = tmpFile.Close()
-			return "", 0, err
-		}
-		expected := expectedChunkSize(rec.TotalSize, rec.ChunkSize, i)
-		chunkPath := filepath.Join(sessionDir, fmt.Sprintf("chunk-%d", i))
-		n, err := appendChunkFile(mw, chunkPath, expected)
-		if err != nil {
-			_ = tmpFile.Close()
-			return "", 0, err
-		}
-		if n != expected {
-			_ = tmpFile.Close()
-			return "", 0, fmt.Errorf("%w: chunk %d size %d does not match expected %d", ErrInvalidChunk, i, n, expected)
-		}
-		written += n
-	}
-
-	if err := tmpFile.Close(); err != nil {
-		return "", 0, fmt.Errorf("close assembled upload: %w", err)
-	}
-	if written != rec.TotalSize {
-		return "", 0, fmt.Errorf("%w: assembled size %d does not match expected %d", ErrInvalidChunk, written, rec.TotalSize)
-	}
-	if rec.ExpectedSHA256 != "" {
-		gotHex := hex.EncodeToString(hasher.Sum(nil))
-		if !strings.EqualFold(gotHex, rec.ExpectedSHA256) {
-			// Delete the session and temp chunks immediately so callers cannot replay /complete to re-hash large files.
-			_, _ = m.db.SQL().ExecContext(context.Background(), `DELETE FROM upload_sessions WHERE id = ?`, uploadID)
-			_ = m.removeUploadDirSafe(uploadID)
-			return "", 0, fmt.Errorf("%w: expected %s, got %s", ErrChecksumMismatch, strings.ToLower(rec.ExpectedSHA256), gotHex)
-		}
-	}
-
-	var finalRel string
 	if err := func() error {
 		unlock := m.lockOwnerRename(rec.OwnerID)
 		defer unlock()
@@ -522,12 +589,24 @@ func (m *Manager) CompleteUpload(ctx context.Context, uploadID string) (string, 
 			return err
 		}
 		finalRel = joinRel(destRel, uniqueName)
-		if err := rootRename(root, userDir, tmpRel, finalRel); err != nil {
+		if err := ensureNoSymlinkAncestors(root, finalRel); err != nil {
+			return err
+		}
+		if err := assertRealDir(userDir); err != nil {
+			return err
+		}
+		finalAbs := filepath.Join(userDir, filepath.FromSlash(finalRel))
+		if err := os.Rename(partPath, finalAbs); err != nil {
 			return mapRootErr(err)
 		}
 		cleanupRel = finalRel
 		return nil
 	}(); err != nil {
+		return "", 0, err
+	}
+
+	destAbs := filepath.Join(userDir, filepath.FromSlash(destRel))
+	if err := syncDir(destAbs); err != nil {
 		return "", 0, err
 	}
 
@@ -573,8 +652,9 @@ func (m *Manager) CompleteUpload(ctx context.Context, uploadID string) (string, 
 	}
 	cleanupRel = ""
 
+	// Do not turn an already-committed upload into a 500 error if temp dir cleanup fails.
 	if err := m.removeUploadDirSafe(uploadID); err != nil {
-		return finalRel, written, err
+		log.Printf("cleanup upload dir %s after commit: %v", uploadID, err)
 	}
 	return finalRel, written, nil
 }
@@ -586,6 +666,9 @@ func (m *Manager) AbortUpload(ctx context.Context, uploadID string) error {
 	if err := ValidateEntryName(uploadID); err != nil {
 		return fmt.Errorf("%w: invalid upload id", ErrInvalidPath)
 	}
+	unlockUpload := m.lockUpload(uploadID)
+	defer unlockUpload()
+
 	res, err := m.db.SQL().ExecContext(ctx, `DELETE FROM upload_sessions WHERE id = ?`, uploadID)
 	if err != nil {
 		return fmt.Errorf("delete upload session: %w", err)
@@ -661,7 +744,66 @@ func (m *Manager) CleanupExpiredUploads(ctx context.Context) (int, error) {
 	}
 
 	orphans, err := m.cleanupOrphanUploadDirs(ctx, now)
-	return removed + orphans, err
+	if err != nil {
+		return removed + orphans, err
+	}
+	staleTmps, tmpErr := m.cleanupStaleAssemblyTmpFiles(ctx, now)
+	return removed + orphans + staleTmps, tmpErr
+}
+
+func (m *Manager) cleanupStaleAssemblyTmpFiles(ctx context.Context, now time.Time) (int, error) {
+	usersBase := filepath.Join(m.dataDir, "files", "users")
+	info, err := os.Lstat(usersBase)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("stat users base dir: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return 0, nil
+	}
+
+	removed := 0
+	stack := []string{usersBase}
+	for len(stack) > 0 {
+		if err := ctx.Err(); err != nil {
+			return removed, err
+		}
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			return removed, fmt.Errorf("read dir during stale tmp cleanup: %w", err)
+		}
+		for _, entry := range entries {
+			mode := entry.Type()
+			if mode&os.ModeSymlink != 0 {
+				continue
+			}
+			full := filepath.Join(cur, entry.Name())
+			if mode.IsDir() {
+				stack = append(stack, full)
+				continue
+			}
+			if !mode.IsRegular() {
+				continue
+			}
+			name := entry.Name()
+			if !strings.HasPrefix(name, ".satchel-upload-") || !strings.HasSuffix(name, ".tmp") {
+				continue
+			}
+			fInfo, err := entry.Info()
+			if err != nil || now.Sub(fInfo.ModTime()) < uploadSessionTTL {
+				continue
+			}
+			if err := os.Remove(full); err != nil && !errors.Is(err, fs.ErrNotExist) {
+				return removed, fmt.Errorf("remove stale upload tmp %s: %w", full, err)
+			}
+			removed++
+		}
+	}
+	return removed, nil
 }
 
 func (m *Manager) cleanupOrphanUploadDirs(ctx context.Context, now time.Time) (int, error) {
@@ -862,39 +1004,79 @@ func expectedChunkSize(totalSize, chunkSize int64, index int) int64 {
 	return remaining
 }
 
-func appendChunkFile(dst io.Writer, chunkPath string, expected int64) (int64, error) {
-	info, err := os.Lstat(chunkPath)
+func openRegularFileReadWrite(path string, flag int) (*os.File, error) {
+	info, err := os.Lstat(path)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return 0, ErrUploadIncomplete
+			return nil, ErrUploadIncomplete
 		}
-		return 0, fmt.Errorf("stat chunk file: %w", err)
+		return nil, fmt.Errorf("stat upload staging file: %w", err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return 0, fmt.Errorf("%w: chunk file is not a regular file", ErrInvalidPath)
+		return nil, fmt.Errorf("%w: upload staging file is not a regular file", ErrInvalidPath)
 	}
-	f, err := os.Open(chunkPath)
+	f, err := os.OpenFile(path, flag, 0)
 	if err != nil {
-		return 0, fmt.Errorf("open chunk file: %w", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, ErrUploadIncomplete
+		}
+		return nil, fmt.Errorf("open upload staging file: %w", err)
 	}
 	fInfo, err := f.Stat()
 	if err != nil {
 		_ = f.Close()
-		return 0, fmt.Errorf("stat open chunk file: %w", err)
+		return nil, fmt.Errorf("stat open upload staging file: %w", err)
 	}
-	if fInfo.Mode()&os.ModeSymlink != 0 || !fInfo.Mode().IsRegular() {
+	if fInfo.Mode()&os.ModeSymlink != 0 || !fInfo.Mode().IsRegular() || !os.SameFile(info, fInfo) {
 		_ = f.Close()
-		return 0, fmt.Errorf("%w: chunk file is not a regular file", ErrInvalidPath)
+		return nil, fmt.Errorf("%w: upload staging file changed while opening", ErrInvalidPath)
 	}
-	n, copyErr := io.Copy(dst, io.LimitReader(f, expected+1))
-	closeErr := f.Close()
-	if copyErr != nil {
-		return n, fmt.Errorf("read chunk file: %w", copyErr)
+	return f, nil
+}
+
+func (m *Manager) invalidateReceivedChunk(ctx context.Context, uploadID string, index int) error {
+	return m.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var rawChunks string
+		if err := conn.QueryRowContext(
+			ctx,
+			`SELECT received_chunks FROM upload_sessions WHERE id = ?`,
+			uploadID,
+		).Scan(&rawChunks); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		chunks, err := parseReceivedChunks(rawChunks)
+		if err != nil {
+			return err
+		}
+		filtered := removeChunkIndex(chunks, index)
+		if len(filtered) == len(chunks) {
+			return nil
+		}
+		encoded, err := json.Marshal(filtered)
+		if err != nil {
+			return err
+		}
+		_, err = conn.ExecContext(
+			ctx,
+			`UPDATE upload_sessions SET received_chunks = ? WHERE id = ?`,
+			string(encoded), uploadID,
+		)
+		return err
+	})
+}
+
+func removeChunkIndex(chunks []int, index int) []int {
+	i := sort.SearchInts(chunks, index)
+	if i >= len(chunks) || chunks[i] != index {
+		return chunks
 	}
-	if closeErr != nil {
-		return n, fmt.Errorf("close chunk file: %w", closeErr)
-	}
-	return n, nil
+	out := make([]int, 0, len(chunks)-1)
+	out = append(out, chunks[:i]...)
+	out = append(out, chunks[i+1:]...)
+	return out
 }
 
 func parseReceivedChunks(raw string) ([]int, error) {

@@ -728,3 +728,228 @@ func TestHasAllChunksConstantSpace(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentCompleteSameUploadID(t *testing.T) {
+	m, _, _, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	payload := bytes.Repeat([]byte("concurrent-complete-"), 64)
+	sess, err := m.InitUpload(ctx, UploadInitRequest{
+		OwnerID:        ownerID,
+		DestRelPath:    "",
+		Filename:       "single.bin",
+		TotalSize:      int64(len(payload)),
+		ChunkSize:      512,
+		ExpectedSHA256: sha256Hex(payload),
+	})
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	for i := 0; i < sess.TotalChunks; i++ {
+		start := int64(i) * sess.ChunkSize
+		end := start + sess.ChunkSize
+		if end > sess.TotalSize {
+			end = sess.TotalSize
+		}
+		if _, err := m.WriteChunk(ctx, sess.ID, i, bytes.NewReader(payload[start:end])); err != nil {
+			t.Fatalf("WriteChunk(%d): %v", i, err)
+		}
+	}
+
+	type res struct {
+		rel string
+		err error
+	}
+	results := make([]res, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			rel, _, err := m.CompleteUpload(ctx, sess.ID)
+			results[idx] = res{rel: rel, err: err}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	okCount := 0
+	notFoundCount := 0
+	var finalRel string
+	for _, r := range results {
+		switch {
+		case r.err == nil:
+			okCount++
+			finalRel = r.rel
+		case errors.Is(r.err, ErrNotFound):
+			notFoundCount++
+		default:
+			t.Fatalf("unexpected error: %v", r.err)
+		}
+	}
+	if okCount != 1 || notFoundCount != 1 {
+		t.Fatalf("expected 1 success and 1 ErrNotFound, got ok=%d notFound=%d", okCount, notFoundCount)
+	}
+	if got := readUserFile(t, m, ownerID, finalRel); !bytes.Equal(got, payload) {
+		t.Fatal("final file content mismatch")
+	}
+	if used := getUserUsedBytes(t, m, ownerID); used != int64(len(payload)) {
+		t.Fatalf("used_bytes = %d, want %d", used, len(payload))
+	}
+}
+
+func TestUploadStagesInSinglePartFileWithoutChunkFiles(t *testing.T) {
+	m, _, dataDir, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	payload := bytes.Repeat([]byte("single-part-stage-"), 150) // 2700 bytes
+	sess, err := m.InitUpload(ctx, UploadInitRequest{
+		OwnerID:        ownerID,
+		DestRelPath:    "",
+		Filename:       "staged.bin",
+		TotalSize:      int64(len(payload)),
+		ChunkSize:      1024,
+		ExpectedSHA256: sha256Hex(payload),
+	})
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+
+	if _, err := m.WriteChunk(ctx, sess.ID, 2, bytes.NewReader(payload[2048:])); err != nil {
+		t.Fatalf("WriteChunk(2): %v", err)
+	}
+	if _, err := m.WriteChunk(ctx, sess.ID, 0, bytes.NewReader(payload[:1024])); err != nil {
+		t.Fatalf("WriteChunk(0): %v", err)
+	}
+
+	entries, err := os.ReadDir(filepath.Join(dataDir, "uploads", sess.ID))
+	if err != nil {
+		t.Fatalf("ReadDir session dir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "payload.part" {
+		names := make([]string, len(entries))
+		for i, e := range entries {
+			names[i] = e.Name()
+		}
+		t.Fatalf("session dir entries = %v, want [payload.part]", names)
+	}
+
+	if _, err := m.WriteChunk(ctx, sess.ID, 1, bytes.NewReader(payload[1024:2048])); err != nil {
+		t.Fatalf("WriteChunk(1): %v", err)
+	}
+	finalRel, size, err := m.CompleteUpload(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("CompleteUpload: %v", err)
+	}
+	if size != int64(len(payload)) {
+		t.Fatalf("size = %d, want %d", size, len(payload))
+	}
+	if got := readUserFile(t, m, ownerID, finalRel); !bytes.Equal(got, payload) {
+		t.Fatal("final file content mismatch")
+	}
+}
+
+func TestUploadInvalidRetryInvalidatesChunkAndRejectsOversizeGrowth(t *testing.T) {
+	m, _, dataDir, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	payload := []byte("0123456789abcdef") // 16 bytes -> chunks 10 and 6
+	sess, err := m.InitUpload(ctx, UploadInitRequest{
+		OwnerID:        ownerID,
+		Filename:       "retry.bin",
+		TotalSize:      int64(len(payload)),
+		ChunkSize:      10,
+		ExpectedSHA256: sha256Hex(payload),
+	})
+	if err != nil {
+		t.Fatalf("InitUpload: %v", err)
+	}
+	if _, err := m.WriteChunk(ctx, sess.ID, 0, bytes.NewReader(payload[:10])); err != nil {
+		t.Fatalf("WriteChunk(0) valid: %v", err)
+	}
+	if _, err := m.WriteChunk(ctx, sess.ID, 1, bytes.NewReader(payload[10:])); err != nil {
+		t.Fatalf("WriteChunk(1) valid: %v", err)
+	}
+
+	// Oversized retry on final chunk must not expand payload.part past TotalSize.
+	if _, err := m.WriteChunk(ctx, sess.ID, 1, bytes.NewReader(bytes.Repeat([]byte("X"), 12))); !errors.Is(err, ErrInvalidChunk) {
+		t.Fatalf("oversized retry = %v, want ErrInvalidChunk", err)
+	}
+	partInfo, err := os.Stat(filepath.Join(dataDir, "uploads", sess.ID, "payload.part"))
+	if err == nil && partInfo.Size() > sess.TotalSize {
+		t.Fatalf("payload.part grew to %d bytes, want <= %d", partInfo.Size(), sess.TotalSize)
+	}
+
+	// Short retry on chunk 0 invalidates it from received_chunks so CompleteUpload refuses stale data.
+	if _, err := m.WriteChunk(ctx, sess.ID, 0, bytes.NewReader([]byte("BAD"))); !errors.Is(err, ErrInvalidChunk) {
+		t.Fatalf("short retry = %v, want ErrInvalidChunk", err)
+	}
+	got, err := m.GetUploadSession(ctx, sess.ID)
+	if err != nil {
+		t.Fatalf("GetUploadSession: %v", err)
+	}
+	if !reflect.DeepEqual(got.ReceivedChunks, []int{}) {
+		t.Fatalf("ReceivedChunks after failed retries = %v, want []", got.ReceivedChunks)
+	}
+	if _, _, err := m.CompleteUpload(ctx, sess.ID); !errors.Is(err, ErrUploadIncomplete) {
+		t.Fatalf("CompleteUpload after failed retries = %v, want ErrUploadIncomplete", err)
+	}
+
+	// Re-upload both valid chunks and verify complete succeeds with exact payload.
+	if _, err := m.WriteChunk(ctx, sess.ID, 0, bytes.NewReader(payload[:10])); err != nil {
+		t.Fatalf("WriteChunk(0) re-upload: %v", err)
+	}
+	if _, err := m.WriteChunk(ctx, sess.ID, 1, bytes.NewReader(payload[10:])); err != nil {
+		t.Fatalf("WriteChunk(1) re-upload: %v", err)
+	}
+	finalRel, size, err := m.CompleteUpload(ctx, sess.ID)
+	if err != nil || size != int64(len(payload)) {
+		t.Fatalf("CompleteUpload = (%q, %d, %v)", finalRel, size, err)
+	}
+	if !bytes.Equal(readUserFile(t, m, ownerID, finalRel), payload) {
+		t.Fatal("final file content mismatch")
+	}
+}
+
+func TestCleanupRemovesStaleSatchelUploadTmpFiles(t *testing.T) {
+	m, _, _, ownerID := newTestManager(t)
+	ctx := context.Background()
+
+	root, userDir, err := m.OpenUserRoot(ownerID)
+	if err != nil {
+		t.Fatalf("OpenUserRoot: %v", err)
+	}
+	_ = root.Close()
+
+	nested := filepath.Join(userDir, "docs")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatalf("mkdir nested: %v", err)
+	}
+	staleTmp := filepath.Join(nested, ".satchel-upload-deadbeef.tmp")
+	freshTmp := filepath.Join(nested, ".satchel-upload-fresh000.tmp")
+	keepFile := filepath.Join(nested, "notes.txt")
+	for _, p := range []string{staleTmp, freshTmp, keepFile} {
+		if err := os.WriteFile(p, []byte("data"), 0o640); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	oldTime := time.Now().Add(-25 * time.Hour)
+	if err := os.Chtimes(staleTmp, oldTime, oldTime); err != nil {
+		t.Fatalf("chtimes staleTmp: %v", err)
+	}
+
+	if _, err := m.CleanupExpiredUploads(ctx); err != nil {
+		t.Fatalf("CleanupExpiredUploads: %v", err)
+	}
+	if _, err := os.Stat(staleTmp); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale tmp file still exists: %v", err)
+	}
+	if _, err := os.Stat(freshTmp); err != nil {
+		t.Fatalf("fresh tmp file missing: %v", err)
+	}
+	if _, err := os.Stat(keepFile); err != nil {
+		t.Fatalf("normal file missing: %v", err)
+	}
+}
