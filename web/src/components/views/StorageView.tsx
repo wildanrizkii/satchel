@@ -125,7 +125,7 @@ export function StorageView({ onNavigate }: { onNavigate: (path: string) => void
   ];
 
   return (
-    <section className="w-full space-y-6 view-enter">
+    <section className="w-full space-y-6">
       <PageHeader
         title="Storage"
         description="Monitor your workspace capacity and clean up large files."
@@ -168,7 +168,7 @@ export function StorageView({ onNavigate }: { onNavigate: (path: string) => void
           onRetry={() => void query.refetch()}
         />
       ) : (
-        <>
+        <div className="space-y-6 view-enter">
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-5 sm:p-6 shadow-[var(--shadow-card)] space-y-5">
             <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
               <div>
@@ -420,7 +420,7 @@ export function StorageView({ onNavigate }: { onNavigate: (path: string) => void
               </div>
             )}
           </section>
-        </>
+        </div>
       )}
 
       <PreviewModal entry={previewEntry} onClose={() => setPreviewEntry(null)} />

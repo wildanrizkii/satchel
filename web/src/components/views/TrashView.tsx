@@ -154,7 +154,7 @@ export function TrashView() {
   };
 
   return (
-    <section className="w-full view-enter space-y-5">
+    <section className="w-full space-y-5">
       <PageHeader
         title="Trash"
         description="Items in Trash are automatically deleted forever after 30 days."
@@ -256,7 +256,7 @@ export function TrashView() {
           tabIndex={0}
           role="region"
           aria-label="Deleted files table"
-          className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
+          className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] view-enter"
         >
           <table className="w-full min-w-[680px] border-separate border-spacing-0 text-left">
             <thead>

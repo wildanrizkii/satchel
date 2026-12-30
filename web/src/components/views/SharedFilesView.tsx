@@ -177,7 +177,7 @@ export function SharedFilesView({
   const isError = byMeQuery.isError && withMeQuery.isError;
 
   return (
-    <section className="w-full space-y-6 view-enter">
+    <section className="w-full space-y-6">
       <PageHeader
         title="Shared Files"
         description={
@@ -252,7 +252,7 @@ export function SharedFilesView({
           tabIndex={0}
           role="region"
           aria-label="Shared files table"
-          className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
+          className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] view-enter"
         >
           <table className="w-full min-w-[660px] border-separate border-spacing-0 text-left">
             <thead>

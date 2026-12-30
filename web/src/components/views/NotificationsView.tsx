@@ -158,7 +158,7 @@ export function NotificationsView({ onNavigate, onOpenFile }: NotificationsViewP
   };
 
   return (
-    <section className="w-full space-y-6 view-enter">
+    <section className="w-full space-y-6">
       <PageHeader
         title="Notifications & Activity"
         description={
@@ -215,7 +215,7 @@ export function NotificationsView({ onNavigate, onOpenFile }: NotificationsViewP
           }
         />
       ) : (
-        <div className="space-y-6">
+        <div className="space-y-6 view-enter">
           {renderGroup("Today", todayItems)}
           {renderGroup("Earlier", earlierItems)}
         </div>

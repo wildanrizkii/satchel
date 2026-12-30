@@ -170,6 +170,7 @@ function renderRouteFallback(
   routeKey: AppRouteKey | null,
   driveHeading: string,
   currentDrivePath = "",
+  driveFirstName?: string,
 ): ReactNode {
   const isFolderDetail = Boolean(currentDrivePath);
 
@@ -219,9 +220,15 @@ function renderRouteFallback(
           ) : (
             <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
               <div className="min-w-0">
-                <div className="h-8 flex items-center">
-                  <Skeleton className="h-7 w-52 max-w-full" />
-                </div>
+                {driveFirstName ? (
+                  <h1 className="text-2xl font-semibold tracking-[-0.02em] text-[var(--fg)]">
+                    Welcome back, {driveFirstName}!
+                  </h1>
+                ) : (
+                  <div className="h-8 flex items-center">
+                    <Skeleton className="h-7 w-52 max-w-full" />
+                  </div>
+                )}
                 <p className="mt-1 text-sm text-[var(--fg-muted)]">
                   Manage your files and keep everything organized in one place.
                 </p>
@@ -799,10 +806,14 @@ export function App() {
     }
   };
 
+  const driveFirstName =
+    (session.user.display_name || session.user.username).trim().split(/\s+/)[0] ||
+    session.user.username;
+
   let pageContent: ReactNode;
   if (routeKey === "drive") {
     pageContent = (
-      <Suspense fallback={renderRouteFallback("drive", driveHeading, currentDrivePath)}>
+      <Suspense fallback={renderRouteFallback("drive", driveHeading, currentDrivePath, driveFirstName)}>
         <DriveView
           user={session.user}
           currentPath={currentDrivePath}

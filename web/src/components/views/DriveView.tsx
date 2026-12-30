@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowDown,
   ArrowUp,
@@ -213,7 +213,36 @@ export function DriveView({
     queryKey: ["files", "list", currentPath, sortField, sortDir],
     queryFn: ({ signal }) => api.listFiles(currentPath, sortField, sortDir, signal),
     enabled: !isSearching,
+    placeholderData: keepPreviousData,
   });
+
+  const isTransitioningFolder =
+    !isSearching && listQuery.isPlaceholderData && listQuery.isFetching;
+
+  const [showTransitionSpinner, setShowTransitionSpinner] = useState(false);
+
+  useEffect(() => {
+    if (!isTransitioningFolder) {
+      setShowTransitionSpinner(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setShowTransitionSpinner(true);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [isTransitioningFolder]);
+
+  const prefetchFolder = useCallback(
+    (relPath: string) => {
+      const clean = relPath.replace(/^\/+|\/+$/g, "");
+      void queryClient.prefetchQuery({
+        queryKey: ["files", "list", clean, sortField, sortDir],
+        queryFn: ({ signal }) => api.listFiles(clean, sortField, sortDir, signal),
+        staleTime: 15_000,
+      });
+    },
+    [queryClient, sortDir, sortField],
+  );
 
   const searchResultsQuery = useQuery({
     queryKey: ["files", "search", currentPath, searchQuery.trim()],
@@ -288,6 +317,10 @@ export function DriveView({
   });
 
   const activeQuery = isSearching ? searchResultsQuery : listQuery;
+  const isInitialLoading =
+    activeQuery.isLoading ||
+    (!isSearching &&
+      (prefsQuery.isLoading || (!isFolderDetail && recentQuery.isLoading)));
   const allCurrentEntries = useMemo<FileEntry[]>(() => {
     if (isSearching) return searchResultsQuery.data?.entries ?? [];
     return listQuery.data?.entries ?? [];
@@ -610,7 +643,7 @@ export function DriveView({
 
   return (
     <div
-      className="relative w-full min-h-[calc(100dvh-7rem)] view-enter space-y-7"
+      className="relative w-full min-h-[calc(100dvh-7rem)] space-y-7"
       onDragEnter={handleDragEnter}
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -666,11 +699,13 @@ export function DriveView({
                   <h1 className="truncate text-2xl font-semibold tracking-[-0.02em] text-[var(--fg)]">
                     {currentFolderName}
                   </h1>
-                  <span className="text-xs font-medium tabular-nums text-[var(--fg-muted)]">
-                    {allCurrentEntries.length}{" "}
-                    {allCurrentEntries.length === 1 ? "item" : "items"} ·{" "}
-                    {formatBytes(folderTotalSize)}
-                  </span>
+                  {!isTransitioningFolder && (
+                    <span className="text-xs font-medium tabular-nums text-[var(--fg-muted)]">
+                      {allCurrentEntries.length}{" "}
+                      {allCurrentEntries.length === 1 ? "item" : "items"} ·{" "}
+                      {formatBytes(folderTotalSize)}
+                    </span>
+                  )}
                 </div>
                 <p className="mt-0.5 text-sm text-[var(--fg-muted)]">
                   Organized subfolders and files inside {currentFolderName}.
@@ -774,7 +809,7 @@ export function DriveView({
         </div>
       )}
 
-      {activeQuery.isLoading ? (
+      {isInitialLoading ? (
         <DriveViewSkeleton isFolderDetail={isFolderDetail} isSearching={isSearching} />
       ) : activeQuery.isError ? (
         <ErrorState
@@ -786,7 +821,7 @@ export function DriveView({
           onRetry={() => void activeQuery.refetch()}
         />
       ) : (
-        <>
+        <div className="space-y-7 view-enter">
           {!isSearching && !isFolderDetail && folders.length > 0 && (
             <section aria-label="My Folders" className="space-y-3">
               <h2 className="text-sm font-semibold text-[var(--fg)]">My Folders</h2>
@@ -809,6 +844,7 @@ export function DriveView({
                       <button
                         type="button"
                         onClick={() => onNavigatePath(folder.rel_path)}
+                        onMouseEnter={() => prefetchFolder(folder.rel_path)}
                         className="flex min-w-0 flex-1 items-center gap-3 text-left"
                       >
                         <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--folder-bg)] text-[var(--folder-fg)]">
@@ -881,8 +917,16 @@ export function DriveView({
           <section aria-label={isFolderDetail ? "Items in Folder" : "My Files"} className="space-y-3.5">
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
               <div className="flex flex-wrap items-center gap-3">
-                <h2 className="text-sm font-semibold text-[var(--fg)]">
-                  {isSearching ? "Matching Items" : isFolderDetail ? "Items in Folder" : "My Files"}
+                <h2 className="flex items-center gap-2 text-sm font-semibold text-[var(--fg)]">
+                  <span>
+                    {isSearching ? "Matching Items" : isFolderDetail ? "Items in Folder" : "My Files"}
+                  </span>
+                  {showTransitionSpinner && (
+                    <Loader2
+                      className="h-3.5 w-3.5 animate-spin text-[var(--fg-muted)]"
+                      aria-label="Loading folder"
+                    />
+                  )}
                 </h2>
                 {!isSearching && !isFolderDetail && (
                   <AnimatedTabs
@@ -1055,7 +1099,11 @@ export function DriveView({
                 tabIndex={0}
                 role="region"
                 aria-label="Files table"
-                className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
+                aria-busy={isTransitioningFolder || undefined}
+                className={cn(
+                  "overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)] transition-opacity duration-150",
+                  isTransitioningFolder && "opacity-60 pointer-events-none",
+                )}
               >
                 <table className="w-full min-w-[640px] border-separate border-spacing-0 text-left">
                   <thead>
@@ -1135,6 +1183,11 @@ export function DriveView({
                             <button
                               type="button"
                               onClick={() => handleOpenOrPreview(entry)}
+                              onMouseEnter={
+                                entry.kind === "dir"
+                                  ? () => prefetchFolder(entry.rel_path)
+                                  : undefined
+                              }
                               className="flex min-w-0 max-w-[340px] items-center gap-3 text-left"
                             >
                               <EntryVisual
@@ -1217,7 +1270,7 @@ export function DriveView({
               </div>
             )}
           </section>
-        </>
+        </div>
       )}
 
       <ActionMenu

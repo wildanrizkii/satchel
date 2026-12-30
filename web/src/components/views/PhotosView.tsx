@@ -207,7 +207,7 @@ export function PhotosView({ baseUrl, onOpenUploadModal }: PhotosViewProps) {
     : [];
 
   return (
-    <section className="w-full space-y-6 view-enter">
+    <section className="w-full space-y-6">
       <PageHeader
         title="Photos"
         description={
@@ -309,7 +309,7 @@ export function PhotosView({ baseUrl, onOpenUploadModal }: PhotosViewProps) {
           }
         />
       ) : (
-        <div className="space-y-8">
+        <div className="space-y-8 view-enter">
           {grouped.map((group) => (
             <div key={group.label} className="space-y-3">
               <div className="flex items-center justify-between gap-2">

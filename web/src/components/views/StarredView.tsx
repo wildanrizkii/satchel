@@ -88,7 +88,7 @@ export function StarredView({ onNavigatePath, onBrowseAll, baseUrl }: StarredVie
   }, [category, filterQuery, starredFiles]);
 
   return (
-    <section className="w-full space-y-6 view-enter">
+    <section className="w-full space-y-6">
       <PageHeader
         title="Favorites"
         description={
@@ -128,7 +128,7 @@ export function StarredView({ onNavigatePath, onBrowseAll, baseUrl }: StarredVie
           }
         />
       ) : (
-        <>
+        <div className="space-y-6 view-enter">
           {starredFolders.length > 0 && (
             <section aria-label="Starred Folders" className="space-y-3">
               <h2 className="text-sm font-semibold text-[var(--fg)]">Starred Folders</h2>
@@ -306,7 +306,7 @@ export function StarredView({ onNavigatePath, onBrowseAll, baseUrl }: StarredVie
               </div>
             )}
           </section>
-        </>
+        </div>
       )}
 
       <PreviewModal
