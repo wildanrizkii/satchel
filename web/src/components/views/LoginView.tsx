@@ -1,13 +1,14 @@
 import { Moon, Sun } from "lucide-react";
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import { ApiError, api } from "../../lib/api";
 import type { ThemeMode } from "../../lib/theme";
 import { sanitizeNextPath } from "../../lib/utils";
 import type { AuthSession } from "../../types";
-import { SatchelLogo } from "../ui/SatchelLogo";
 import { Button } from "../ui/Button";
 import { Input, Label } from "../ui/Input";
+import { LookoutMascot, type LookoutHandle, type LookoutMood } from "../ui/LookoutMascot";
 import { PasswordInput } from "../ui/PasswordInput";
+import { SatchelLogo } from "../ui/SatchelLogo";
 import { InlineAlert } from "../ui/StateBlock";
 
 interface LoginViewProps {
@@ -20,16 +21,55 @@ interface LoginViewProps {
 export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginViewProps) {
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [succeeded, setSucceeded] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [moodOverride, setMoodOverride] = useState<LookoutMood | null>(null);
+
+  const cardRef = useRef<HTMLDivElement>(null);
+  const formRef = useRef<HTMLFormElement>(null);
+  const passwordWrapRef = useRef<HTMLDivElement>(null);
+  const lookoutRef = useRef<LookoutHandle>(null);
+  const moodTimerRef = useRef<number>(0);
+  const redirectTimerRef = useRef<number>(0);
 
   const safeRedirect = sanitizeNextPath(nextParam);
 
+  useEffect(() => {
+    return () => {
+      window.clearTimeout(moodTimerRef.current);
+      window.clearTimeout(redirectTimerRef.current);
+    };
+  }, []);
+
+  const flashMood = (mood: LookoutMood, ms = 1800) => {
+    window.clearTimeout(moodTimerRef.current);
+    setMoodOverride(mood);
+    moodTimerRef.current = window.setTimeout(() => {
+      setMoodOverride(null);
+    }, ms);
+  };
+
+  const handleTogglePassword = () => {
+    setShowPassword((prev) => !prev);
+    const btn = passwordWrapRef.current?.querySelector<HTMLButtonElement>(
+      '[data-lookout="reveal"]',
+    );
+    if (btn) {
+      const r = btn.getBoundingClientRect();
+      lookoutRef.current?.peek({ x: r.left + r.width / 2, y: r.top + r.height / 2 }, 1400);
+    }
+  };
+
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (submitting || succeeded) return;
+
     const trimmedUser = username.trim();
     if (!trimmedUser || !password) {
       setError("Enter your username or email and password.");
+      flashMood("sad");
       return;
     }
 
@@ -37,8 +77,13 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
     setError(null);
     try {
       const session = await api.login(trimmedUser, password);
-      onSuccess(session, safeRedirect);
+      setSucceeded(true);
+      setMoodOverride("happy");
+      redirectTimerRef.current = window.setTimeout(() => {
+        onSuccess(session, safeRedirect);
+      }, 450);
     } catch (err) {
+      flashMood("sad");
       if (err instanceof ApiError) {
         if (err.status === 401) {
           setError("Invalid username/email or password.");
@@ -50,7 +95,6 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
       } else {
         setError("Unable to connect to the server.");
       }
-    } finally {
       setSubmitting(false);
     }
   };
@@ -73,19 +117,42 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
         </Button>
       </div>
 
-      <main className="flex flex-1 items-center justify-center px-4 pb-12">
-        <div className="w-full max-w-sm rounded-xl border border-[var(--border)] bg-[var(--surface)] p-6 sm:p-8 shadow-[var(--shadow-popover)] view-enter">
-          <div className="flex items-center gap-3 mb-6">
-            <SatchelLogo size={36} />
-            <div>
-              <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)]">
-                satchel
-              </h1>
-              <p className="text-sm text-[var(--fg-muted)]">Sign in to access your workspace.</p>
-            </div>
+      <main className="flex flex-1 items-center justify-center px-6 pb-12">
+        <div
+          ref={cardRef}
+          className="grid w-full max-w-3xl overflow-hidden rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-popover)] view-enter md:grid-cols-[minmax(0,5fr)_minmax(0,7fr)]"
+        >
+          <div className="flex flex-col items-center justify-center gap-6 border-b border-[var(--border)] bg-[var(--surface-elevated)]/60 px-8 py-10 md:border-r md:border-b-0 md:py-12">
+            <LookoutMascot
+              ref={lookoutRef}
+              cardRef={cardRef}
+              formRef={formRef}
+              moodOverride={moodOverride}
+              size={176}
+            />
+            <p className="max-w-[22ch] text-center text-sm text-pretty text-[var(--fg-muted)]">
+              I read along as you type. I won&apos;t look at your password.
+            </p>
           </div>
 
-          <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+          <form
+            ref={formRef}
+            onSubmit={handleSubmit}
+            className="flex flex-col justify-center gap-5 px-8 py-10"
+            noValidate
+          >
+            <div className="flex items-center gap-3">
+              <SatchelLogo size={36} />
+              <div>
+                <h1 className="text-xl font-semibold tracking-[-0.02em] text-[var(--fg)]">
+                  satchel
+                </h1>
+                <p className="text-sm text-[var(--fg-muted)]">
+                  Sign in to continue to your Satchel workspace.
+                </p>
+              </div>
+            </div>
+
             <div className="space-y-1.5">
               <Label htmlFor="login-username">Username or email</Label>
               <Input
@@ -97,18 +164,17 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
                 autoCapitalize="none"
                 spellCheck={false}
                 enterKeyHint="next"
-                autoFocus
                 required
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                disabled={submitting}
+                disabled={submitting || succeeded}
                 hasError={Boolean(error)}
                 placeholder="username or name@company.com"
-                className="text-base sm:text-sm"
+                className="h-11 text-base sm:h-11 md:text-sm"
               />
             </div>
 
-            <div className="space-y-1.5">
+            <div ref={passwordWrapRef} className="space-y-1.5">
               <Label htmlFor="login-password">Password</Label>
               <PasswordInput
                 id="login-password"
@@ -116,18 +182,31 @@ export function LoginView({ nextParam, theme, onToggleTheme, onSuccess }: LoginV
                 autoComplete="current-password"
                 enterKeyHint="done"
                 required
+                show={showPassword}
+                onToggleShow={handleTogglePassword}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                disabled={submitting}
+                disabled={submitting || succeeded}
                 hasError={Boolean(error)}
+                className="h-11 sm:h-11 md:text-sm"
               />
             </div>
 
             {error && <InlineAlert>{error}</InlineAlert>}
 
-            <Button type="submit" variant="primary" size="lg" disabled={submitting} className="w-full">
-              {submitting ? "Signing in..." : "Sign In"}
+            <Button
+              type="submit"
+              variant="primary"
+              size="lg"
+              disabled={submitting || succeeded}
+              className="w-full"
+            >
+              {succeeded ? "Signed in. Redirecting…" : submitting ? "Signing in…" : "Sign in"}
             </Button>
+
+            <p aria-live="polite" className="sr-only">
+              {succeeded ? "Signed in. Redirecting to your Satchel workspace." : ""}
+            </p>
           </form>
         </div>
       </main>

@@ -89,6 +89,10 @@
   --storage-seg-video: #52525b;
   --storage-seg-doc: #a1a1aa;
   --storage-seg-other: #d4d4d8;
+  --lookout-sclera: var(--bg);
+  --lookout-iris: #2563eb;
+  --lookout-pupil: #09090b;
+  --lookout-glint: #ffffff;
   --shadow-card: 0 1px 2px rgb(17 24 39 / 0.04);
   --shadow-popover: 0 8px 24px -6px rgb(17 24 39 / 0.12), 0 2px 6px -2px rgb(17 24 39 / 0.06);
   --shadow-dialog: 0 18px 40px -12px rgb(17 24 39 / 0.2), 0 4px 12px -4px rgb(17 24 39 / 0.08);
@@ -127,6 +131,10 @@
   --storage-seg-video: #71717a;
   --storage-seg-doc: #52525b;
   --storage-seg-other: #3f3f46;
+  --lookout-sclera: #f4f4f5;
+  --lookout-iris: #60a5fa;
+  --lookout-pupil: #09090b;
+  --lookout-glint: #ffffff;
   --shadow-card: 0 1px 2px rgb(0 0 0 / 0.45);
   --shadow-popover: 0 12px 32px -8px rgb(0 0 0 / 0.7), 0 2px 8px -2px rgb(0 0 0 / 0.45);
   --shadow-dialog: 0 24px 52px -12px rgb(0 0 0 / 0.8), 0 6px 14px -4px rgb(0 0 0 / 0.55);
@@ -283,6 +291,14 @@ input[type="search"]::-webkit-search-decoration {
 
 .view-enter {
   animation: viewEnter 140ms ease-out backwards;
+}
+
+.lookout-mouth {
+  transition: d 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.lookout-brow {
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 [data-satchel-overlay] {
@@ -475,6 +491,11 @@ input[type="search"]::-webkit-search-decoration {
   [data-satchel-overlay][data-state="open"],
   [data-satchel-dialog][data-state="open"] {
     animation: none;
+  }
+
+  .lookout-mouth,
+  .lookout-brow {
+    transition: none !important;
   }
 
   *,

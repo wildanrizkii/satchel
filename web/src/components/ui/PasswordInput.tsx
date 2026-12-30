@@ -34,8 +34,10 @@ export const PasswordInput = forwardRef<HTMLInputElement, PasswordInputProps>(
         />
         <button
           type="button"
+          data-lookout="reveal"
           aria-label={visible ? "Hide password" : "Show password"}
           aria-pressed={visible}
+          onMouseDown={(e) => e.preventDefault()}
           onClick={handleToggle}
           disabled={disabled}
           className="absolute right-0 top-0 inline-flex h-full w-11 items-center justify-center rounded-r-lg text-[var(--fg-muted)] hover:text-[var(--fg)] disabled:opacity-50"
