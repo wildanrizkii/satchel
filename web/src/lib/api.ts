@@ -37,11 +37,13 @@ import type {
 
 export class ApiError extends Error {
   readonly status: number;
+  readonly retryAfterMs?: number;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, retryAfterMs?: number) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.retryAfterMs = retryAfterMs;
   }
 
   get isUnauthorized(): boolean {
@@ -106,7 +108,16 @@ async function request<T>(url: string, options: RequestOptions = {}): Promise<T>
     unauthorizedHandler();
   }
 
-  throw new ApiError(res.status, message);
+  let retryAfterMs: number | undefined;
+  const retryHeader = res.headers.get("Retry-After");
+  if (retryHeader) {
+    const seconds = Number(retryHeader.trim());
+    if (Number.isFinite(seconds) && seconds > 0) {
+      retryAfterMs = Math.ceil(seconds * 1000);
+    }
+  }
+
+  throw new ApiError(res.status, message, retryAfterMs);
 }
 
 function buildQuery(params: Record<string, string | number | undefined | null>): string {

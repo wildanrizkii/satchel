@@ -47,9 +47,9 @@ export function FileListSkeleton({ rows = 6 }: { rows?: number }) {
       aria-label="Loading files"
       className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
     >
-      <table className="w-full min-w-[640px] border-collapse text-left">
+      <table className="w-full min-w-[640px] border-separate border-spacing-0 text-left">
         <thead>
-          <tr className="border-b border-[var(--border)] bg-[var(--bg)] text-xs font-medium text-[var(--fg-muted)]">
+          <tr className="text-xs font-medium text-[var(--fg-muted)] [&_th]:border-b [&_th]:border-[var(--border)] [&_th]:bg-[var(--bg)]">
             <th scope="col" className="w-11 px-4 py-3">
               <Skeleton className="h-4 w-4 rounded" />
             </th>
@@ -70,7 +70,7 @@ export function FileListSkeleton({ rows = 6 }: { rows?: number }) {
             </th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-[var(--border)] text-sm">
+        <tbody className="text-sm [&_td]:border-b [&_td]:border-[var(--border)] [&_tr:last-child_td]:border-b-0">
           {Array.from({ length: rows }).map((_, i) => (
             <tr key={i}>
               <td className="px-4 py-3">
@@ -118,22 +118,13 @@ export function DriveViewSkeleton({
   isFolderDetail?: boolean;
   isSearching?: boolean;
 }) {
-  const folderCardCount = isFolderDetail ? 4 : 3;
-
   return (
     <div aria-busy="true" aria-label="Loading files" className="space-y-7">
-      {!isSearching && (
+      {!isSearching && !isFolderDetail && (
         <section className="space-y-3">
-          <h2 className="text-sm font-semibold text-[var(--fg)]">
-            {isFolderDetail ? "Subfolders" : "My Folders"}
-          </h2>
-          <div
-            className={cn(
-              "grid grid-cols-1 gap-3 sm:grid-cols-2",
-              isFolderDetail ? "lg:grid-cols-4" : "lg:grid-cols-3",
-            )}
-          >
-            {Array.from({ length: folderCardCount }).map((_, i) => (
+          <h2 className="text-sm font-semibold text-[var(--fg)]">My Folders</h2>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {Array.from({ length: 3 }).map((_, i) => (
               <div
                 key={i}
                 className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--border)] bg-[var(--surface)] px-3.5 py-3 shadow-[var(--shadow-card)]"
@@ -177,7 +168,7 @@ export function DriveViewSkeleton({
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div className="flex flex-wrap items-center gap-3">
             <h2 className="text-sm font-semibold text-[var(--fg)]">
-              {isSearching ? "Matching Items" : isFolderDetail ? "Files in Folder" : "My Files"}
+              {isSearching ? "Matching Items" : isFolderDetail ? "Items in Folder" : "My Files"}
             </h2>
             {!isSearching && (
               <Skeleton
@@ -268,9 +259,9 @@ export function FavoritesViewSkeleton({ rows = 4 }: { rows?: number }) {
         </div>
 
         <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]">
-          <table className="w-full min-w-[620px] border-collapse text-left">
+          <table className="w-full min-w-[620px] border-separate border-spacing-0 text-left">
             <thead>
-              <tr className="border-b border-[var(--border)] bg-[var(--bg)] text-xs font-medium text-[var(--fg-muted)]">
+              <tr className="text-xs font-medium text-[var(--fg-muted)] [&_th]:border-b [&_th]:border-[var(--border)] [&_th]:bg-[var(--bg)]">
                 <th scope="col" className="px-4 py-3">
                   File Name
                 </th>
@@ -288,7 +279,7 @@ export function FavoritesViewSkeleton({ rows = 4 }: { rows?: number }) {
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border)] text-sm">
+            <tbody className="text-sm [&_td]:border-b [&_td]:border-[var(--border)] [&_tr:last-child_td]:border-b-0">
               {Array.from({ length: rows }).map((_, i) => (
                 <tr key={i}>
                   <td className="px-4 py-3">
@@ -329,9 +320,9 @@ export function SharedFilesTableSkeleton({ rows = 5 }: { rows?: number }) {
       aria-label="Loading shared files"
       className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
     >
-      <table className="w-full min-w-[660px] border-collapse text-left">
+      <table className="w-full min-w-[660px] border-separate border-spacing-0 text-left">
         <thead>
-          <tr className="border-b border-[var(--border)] bg-[var(--bg)] text-xs font-medium text-[var(--fg-muted)]">
+          <tr className="text-xs font-medium text-[var(--fg-muted)] [&_th]:border-b [&_th]:border-[var(--border)] [&_th]:bg-[var(--bg)]">
             <th scope="col" className="px-4 py-3">
               File Name
             </th>
@@ -349,7 +340,7 @@ export function SharedFilesTableSkeleton({ rows = 5 }: { rows?: number }) {
             </th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-[var(--border)] text-sm">
+        <tbody className="text-sm [&_td]:border-b [&_td]:border-[var(--border)] [&_tr:last-child_td]:border-b-0">
           {Array.from({ length: rows }).map((_, i) => (
             <tr key={i}>
               <td className="px-4 py-3">
@@ -400,9 +391,9 @@ export function TrashSkeleton({ rows = 5 }: { rows?: number }) {
       aria-label="Loading deleted files"
       className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
     >
-      <table className="w-full min-w-[680px] border-collapse text-left">
+      <table className="w-full min-w-[680px] border-separate border-spacing-0 text-left">
         <thead>
-          <tr className="border-b border-[var(--border)] bg-[var(--bg)] text-xs font-medium text-[var(--fg-muted)]">
+          <tr className="text-xs font-medium text-[var(--fg-muted)] [&_th]:border-b [&_th]:border-[var(--border)] [&_th]:bg-[var(--bg)]">
             <th scope="col" className="px-4 py-3">
               File Name
             </th>
@@ -423,7 +414,7 @@ export function TrashSkeleton({ rows = 5 }: { rows?: number }) {
             </th>
           </tr>
         </thead>
-        <tbody className="divide-y divide-[var(--border)] text-sm">
+        <tbody className="text-sm [&_td]:border-b [&_td]:border-[var(--border)] [&_tr:last-child_td]:border-b-0">
           {Array.from({ length: rows }).map((_, i) => (
             <tr key={i}>
               <td className="px-4 py-3">
@@ -704,9 +695,9 @@ export function StorageViewSkeleton() {
         </div>
 
         <div className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]">
-          <table className="w-full min-w-[640px] border-collapse text-left">
+          <table className="w-full min-w-[640px] border-separate border-spacing-0 text-left">
             <thead>
-              <tr className="border-b border-[var(--border)] bg-[var(--bg)] text-xs font-medium text-[var(--fg-muted)]">
+              <tr className="text-xs font-medium text-[var(--fg-muted)] [&_th]:border-b [&_th]:border-[var(--border)] [&_th]:bg-[var(--bg)]">
                 <th scope="col" className="px-4 py-3">
                   File Name
                 </th>
@@ -724,7 +715,7 @@ export function StorageViewSkeleton() {
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border)] text-sm">
+            <tbody className="text-sm [&_td]:border-b [&_td]:border-[var(--border)] [&_tr:last-child_td]:border-b-0">
               {Array.from({ length: 5 }).map((_, i) => (
                 <tr key={i}>
                   <td className="px-4 py-3">

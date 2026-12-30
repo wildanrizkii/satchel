@@ -3,6 +3,8 @@ import type { UploadCompleteResponse, UploadSession } from "../types";
 
 export const DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024;
 const MAX_CHUNK_RETRIES = 3;
+const MAX_RATE_LIMIT_RETRIES = 6;
+const MAX_RETRY_WAIT_MS = 30_000;
 const DEFAULT_CONCURRENCY = 2;
 
 export type UploadStatus =
@@ -130,11 +132,37 @@ async function abortSession(target: UploadTarget, sessionId: string): Promise<vo
   }
 }
 
+async function retryOnRateLimit<T>(
+  fn: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await fn();
+    } catch (err) {
+      if (
+        isAbortError(err) ||
+        !(err instanceof ApiError) ||
+        err.status !== 429 ||
+        attempt >= MAX_RATE_LIMIT_RETRIES
+      ) {
+        throw err;
+      }
+      const fallbackMs = Math.min(10_000, 1_000 * 2 ** attempt);
+      const waitMs = Math.min(
+        MAX_RETRY_WAIT_MS,
+        Math.max(250, err.retryAfterMs ?? fallbackMs),
+      );
+      await sleep(waitMs, signal);
+    }
+  }
+}
+
 export async function uploadFileChunked(options: UploadFileOptions): Promise<UploadCompleteResponse> {
   const { file, target, signal, onSession, onProgress } = options;
   const concurrency = Math.max(1, Math.min(options.concurrency ?? DEFAULT_CONCURRENCY, 4));
 
-  const session = await initSession(target, file, signal);
+  const session = await retryOnRateLimit(() => initSession(target, file, signal), signal);
   onSession?.(session);
 
   const chunkSize = session.chunk_size > 0 ? session.chunk_size : DEFAULT_CHUNK_SIZE;
@@ -243,7 +271,7 @@ export async function uploadFileChunked(options: UploadFileOptions): Promise<Upl
   }
 
   try {
-    return await completeSession(target, session.id, signal);
+    return await retryOnRateLimit(() => completeSession(target, session.id, signal), signal);
   } catch (err) {
     if (isAbortError(err)) {
       void abortSession(target, session.id).catch(() => {});
@@ -254,9 +282,19 @@ export async function uploadFileChunked(options: UploadFileOptions): Promise<Upl
 
 export type UploadQueueListener = (tasks: UploadTask[]) => void;
 
+export interface UploadBatchSummary {
+  succeeded: number;
+  failed: number;
+  cancelled: number;
+  lastSucceededTask?: UploadTask;
+  lastFailedTask?: UploadTask;
+  lastError?: string;
+}
+
 export interface UploadQueueCallbacks {
   onFileComplete?: (task: UploadTask) => void;
   onFileError?: (task: UploadTask, error: string) => void;
+  onBatchComplete?: (summary: UploadBatchSummary) => void;
   onChange?: UploadQueueListener;
 }
 
@@ -370,18 +408,36 @@ export class UploadQueue {
   private async drain() {
     if (this.running) return;
     this.running = true;
+    const summary: UploadBatchSummary = {
+      succeeded: 0,
+      failed: 0,
+      cancelled: 0,
+    };
     try {
       while (true) {
         const next = this.tasks.find((t) => t.status === "queued");
         if (!next) break;
-        await this.processTask(next);
+        const outcome = await this.processTask(next);
+        if (outcome === "done") {
+          summary.succeeded += 1;
+          summary.lastSucceededTask = { ...next };
+        } else if (outcome === "error") {
+          summary.failed += 1;
+          summary.lastFailedTask = { ...next };
+          summary.lastError = next.error;
+        } else if (outcome === "cancelled") {
+          summary.cancelled += 1;
+        }
       }
     } finally {
       this.running = false;
+      if (summary.succeeded > 0 || summary.failed > 0) {
+        this.callbacks.onBatchComplete?.(summary);
+      }
     }
   }
 
-  private async processTask(task: UploadTask) {
+  private async processTask(task: UploadTask): Promise<"done" | "error" | "cancelled"> {
     const controller = new AbortController();
     this.controllers.set(task.id, controller);
     const isCurrent = () => this.controllers.get(task.id) === controller;
@@ -418,25 +474,27 @@ export class UploadQueue {
         },
       });
 
-      if (!isCurrent()) return;
+      if (!isCurrent()) return "cancelled";
       task.status = "done";
       task.uploadedBytes = task.totalBytes;
       task.progress = 100;
       task.resultPath = result.path;
       this.emit();
       this.callbacks.onFileComplete?.({ ...task });
+      return "done";
     } catch (err) {
-      if (!isCurrent()) return;
+      if (!isCurrent()) return "cancelled";
       if (isAbortError(err) || controller.signal.aborted) {
         task.status = "cancelled";
         this.emit();
-        return;
+        return "cancelled";
       }
       const message = err instanceof Error ? err.message : "Gagal mengunggah file";
       task.status = "error";
       task.error = message;
       this.emit();
       this.callbacks.onFileError?.({ ...task }, message);
+      return "error";
     } finally {
       if (isCurrent()) {
         this.controllers.delete(task.id);

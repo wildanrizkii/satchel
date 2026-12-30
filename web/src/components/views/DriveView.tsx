@@ -315,7 +315,7 @@ export function DriveView({
     } else if (isFolderDetail) {
       source =
         folderCategory === "all"
-          ? currentFiles
+          ? allCurrentEntries
           : currentFiles.filter((e) => classifyFileGroup(e.name) === folderCategory);
     } else {
       if (dashboardTab === "recent") {
@@ -658,7 +658,7 @@ export function DriveView({
 
           <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
             <div className="flex items-center gap-3.5 min-w-0">
-              <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--surface)] text-[var(--fg-muted)]">
+              <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[var(--folder-bg)] text-[var(--folder-fg)]">
                 <Folder className="h-5 w-5" aria-hidden="true" />
               </span>
               <div className="min-w-0">
@@ -787,17 +787,10 @@ export function DriveView({
         />
       ) : (
         <>
-          {!isSearching && folders.length > 0 && (
-            <section aria-label={isFolderDetail ? "Subfolders" : "My Folders"} className="space-y-3">
-              <h2 className="text-sm font-semibold text-[var(--fg)]">
-                {isFolderDetail ? "Subfolders" : "My Folders"}
-              </h2>
-              <div
-                className={cn(
-                  "grid grid-cols-1 gap-3 sm:grid-cols-2",
-                  isFolderDetail ? "lg:grid-cols-4" : "lg:grid-cols-3",
-                )}
-              >
+          {!isSearching && !isFolderDetail && folders.length > 0 && (
+            <section aria-label="My Folders" className="space-y-3">
+              <h2 className="text-sm font-semibold text-[var(--fg)]">My Folders</h2>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {folders.map((folder) => {
                   const isDropTarget = dropTargetPath === folder.rel_path;
                   return (
@@ -818,7 +811,7 @@ export function DriveView({
                         onClick={() => onNavigatePath(folder.rel_path)}
                         className="flex min-w-0 flex-1 items-center gap-3 text-left"
                       >
-                        <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)] text-[var(--fg-muted)]">
+                        <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--folder-bg)] text-[var(--folder-fg)]">
                           <Folder className="h-4 w-4" aria-hidden="true" />
                         </span>
                         <div className="min-w-0 flex-1">
@@ -831,29 +824,15 @@ export function DriveView({
                         </div>
                       </button>
 
-                      {isFolderDetail ? (
-                        <div className="flex items-center gap-0.5 shrink-0">
-                          <Button
-                            variant="ghost"
-                            size="icon"
-                            className="h-8 w-8 min-h-[32px] min-w-[32px]"
-                            aria-label={`Folder actions for ${folder.name}`}
-                            onClick={(e) => openMenu(folder, e.currentTarget)}
-                          >
-                            <MoreVertical className="h-4 w-4 text-[var(--fg-muted)]" aria-hidden="true" />
-                          </Button>
-                        </div>
-                      ) : (
-                        <Button
-                          variant="ghost"
-                          size="icon"
-                          className="h-8 w-8 min-h-[32px] min-w-[32px] shrink-0"
-                          aria-label={`Actions for ${folder.name}`}
-                          onClick={(e) => openMenu(folder, e.currentTarget)}
-                        >
-                          <MoreVertical className="h-4 w-4 text-[var(--fg-muted)]" aria-hidden="true" />
-                        </Button>
-                      )}
+                      <Button
+                        variant="ghost"
+                        size="icon"
+                        className="h-8 w-8 min-h-[32px] min-w-[32px] shrink-0"
+                        aria-label={`Actions for ${folder.name}`}
+                        onClick={(e) => openMenu(folder, e.currentTarget)}
+                      >
+                        <MoreVertical className="h-4 w-4 text-[var(--fg-muted)]" aria-hidden="true" />
+                      </Button>
                     </div>
                   );
                 })}
@@ -899,11 +878,11 @@ export function DriveView({
             </section>
           )}
 
-          <section aria-label={isFolderDetail ? "Files in Folder" : "My Files"} className="space-y-3.5">
+          <section aria-label={isFolderDetail ? "Items in Folder" : "My Files"} className="space-y-3.5">
             <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
               <div className="flex flex-wrap items-center gap-3">
                 <h2 className="text-sm font-semibold text-[var(--fg)]">
-                  {isSearching ? "Matching Items" : isFolderDetail ? "Files in Folder" : "My Files"}
+                  {isSearching ? "Matching Items" : isFolderDetail ? "Items in Folder" : "My Files"}
                 </h2>
                 {!isSearching && !isFolderDetail && (
                   <AnimatedTabs
@@ -1027,17 +1006,21 @@ export function DriveView({
                 icon={<Folder className="h-5 w-5" aria-hidden="true" />}
                 title={
                   tableFilter || isSearching
-                    ? "No matching files"
+                    ? "No matching items"
                     : dashboardTab === "starred" && !isFolderDetail
                       ? "No starred files yet"
                       : dashboardTab === "recent" && !isFolderDetail
                         ? "No recent files yet"
-                        : "This folder has no files yet"
+                        : folderCategory !== "all" && isFolderDetail
+                          ? "No matching files in this category"
+                          : "This folder is empty"
                 }
                 description={
                   tableFilter || isSearching
                     ? "Try a different search term or clear your active filter."
-                    : "Upload files or drag and drop them anywhere on this page."
+                    : isFolderDetail
+                      ? "Upload files, create a subfolder, or drag and drop items anywhere on this page."
+                      : "Upload files or drag and drop them anywhere on this page."
                 }
                 actions={
                   !tableFilter && !isSearching ? (
@@ -1074,9 +1057,9 @@ export function DriveView({
                 aria-label="Files table"
                 className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
               >
-                <table className="w-full min-w-[640px] border-collapse text-left">
+                <table className="w-full min-w-[640px] border-separate border-spacing-0 text-left">
                   <thead>
-                    <tr className="border-b border-[var(--border)] bg-[var(--bg)] text-xs font-medium text-[var(--fg-muted)]">
+                    <tr className="text-xs font-medium text-[var(--fg-muted)] [&_th]:border-b [&_th]:border-[var(--border)] [&_th]:bg-[var(--bg)]">
                       <th scope="col" className="w-11 px-4 py-3">
                         <Checkbox
                           aria-label={allSelected ? "Deselect all files" : "Select all files"}
@@ -1085,13 +1068,13 @@ export function DriveView({
                         />
                       </th>
                       <th scope="col" className="px-3 py-3">
-                        File Name
+                        {isFolderDetail || isSearching ? "Name" : "File Name"}
                       </th>
                       <th scope="col" className="px-3 py-3">
                         Location
                       </th>
                       <th scope="col" className="px-3 py-3">
-                        File Size
+                        {isFolderDetail || isSearching ? "Size" : "File Size"}
                       </th>
                       <th scope="col" className="px-3 py-3">
                         Last Modified
@@ -1101,10 +1084,11 @@ export function DriveView({
                       </th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[var(--border)] text-sm">
+                  <tbody className="text-sm [&_td]:border-b [&_td]:border-[var(--border)] [&_tr:last-child_td]:border-b-0">
                     {displayedTableEntries.map((entry) => {
                       const isChecked = selectedPaths.has(entry.rel_path);
                       const isStarred = starredSet.has(entry.rel_path);
+                      const isDropTarget = entry.kind === "dir" && dropTargetPath === entry.rel_path;
                       return (
                         <tr
                           key={entry.rel_path}
@@ -1116,11 +1100,28 @@ export function DriveView({
                             e.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify(paths));
                             e.dataTransfer.effectAllowed = "move";
                           }}
+                          onDragOver={
+                            entry.kind === "dir"
+                              ? (e) => handleFolderDragOver(e, entry.rel_path)
+                              : undefined
+                          }
+                          onDragLeave={
+                            entry.kind === "dir"
+                              ? (e) => handleFolderDragLeave(e, entry.rel_path)
+                              : undefined
+                          }
+                          onDrop={
+                            entry.kind === "dir"
+                              ? (e) => handleFolderDrop(e, entry.rel_path)
+                              : undefined
+                          }
                           className={cn(
                             "transition-colors duration-120",
-                            isChecked
-                              ? "bg-[var(--accent-soft)]/45"
-                              : "hover:bg-[var(--surface-elevated)]/60",
+                            isDropTarget
+                              ? "bg-[var(--accent-soft)]/50 [&_td]:border-b-[var(--accent)]"
+                              : isChecked
+                                ? "bg-[var(--accent-soft)]/45"
+                                : "hover:bg-[var(--surface-elevated)]/60",
                           )}
                         >
                           <td className="px-4 py-3">

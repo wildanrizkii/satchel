@@ -989,8 +989,7 @@ func (s *server) handlePublicShareDelete(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *server) handlePublicShareUploadInit(w http.ResponseWriter, r *http.Request) {
-	if !s.uploadRL.Reserve(auth.RateLimitIP(s.clientIP(r))) {
-		writeError(w, http.StatusTooManyRequests, "too many upload requests")
+	if !s.reserveUpload(w, r) {
 		return
 	}
 
@@ -1100,8 +1099,7 @@ func (s *server) handlePublicShareUploadPutChunk(w http.ResponseWriter, r *http.
 }
 
 func (s *server) handlePublicShareUploadComplete(w http.ResponseWriter, r *http.Request) {
-	if !s.uploadRL.Reserve(auth.RateLimitIP(s.clientIP(r))) {
-		writeError(w, http.StatusTooManyRequests, "too many upload requests")
+	if !s.reserveUpload(w, r) {
 		return
 	}
 	access, user, ok := s.resolveShare(w, r, "")

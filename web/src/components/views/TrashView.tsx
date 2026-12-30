@@ -258,9 +258,9 @@ export function TrashView() {
           aria-label="Deleted files table"
           className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
         >
-          <table className="w-full min-w-[680px] border-collapse text-left">
+          <table className="w-full min-w-[680px] border-separate border-spacing-0 text-left">
             <thead>
-              <tr className="border-b border-[var(--border)] bg-[var(--bg)] text-xs font-medium text-[var(--fg-muted)]">
+              <tr className="text-xs font-medium text-[var(--fg-muted)] [&_th]:border-b [&_th]:border-[var(--border)] [&_th]:bg-[var(--bg)]">
                 <th scope="col" className="px-4 py-3">
                   File Name
                 </th>
@@ -281,7 +281,7 @@ export function TrashView() {
                 </th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-[var(--border)] text-sm">
+            <tbody className="text-sm [&_td]:border-b [&_td]:border-[var(--border)] [&_tr:last-child_td]:border-b-0">
               {filteredItems.map((item) => {
                 const { Icon } = getEntryIcon({ name: item.original_name, kind: item.kind });
                 const retention = getRetentionInfo(item.purge_after);

@@ -63,7 +63,7 @@ func main() {
 		Sessions: sessionStore,
 		LoginRL:  auth.NewRateLimiter(10, 15*time.Minute),
 		ShareRL:  auth.NewRateLimiter(10, 15*time.Minute),
-		UploadRL: auth.NewRateLimiter(120, time.Minute),
+		UploadRL: auth.NewRateLimiter(600, time.Minute),
 		Storage:  store,
 		Shares:   shareSvc,
 		StaticFS: staticFS,

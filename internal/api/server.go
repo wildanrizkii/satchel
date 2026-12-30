@@ -76,7 +76,7 @@ func NewHandler(d Deps) http.Handler {
 	}
 	uploadRL := d.UploadRL
 	if uploadRL == nil {
-		uploadRL = auth.NewRateLimiter(120, time.Minute)
+		uploadRL = auth.NewRateLimiter(600, time.Minute)
 	}
 
 	s := &server{
@@ -393,6 +393,20 @@ func writeStorageErr(w http.ResponseWriter, err error) {
 		log.Printf("storage error: %v", err)
 		writeError(w, http.StatusInternalServerError, "internal server error")
 	}
+}
+
+func (s *server) reserveUpload(w http.ResponseWriter, r *http.Request) bool {
+	ok, wait := s.uploadRL.ReserveWait(auth.RateLimitIP(s.clientIP(r)))
+	if ok {
+		return true
+	}
+	secs := int((wait + time.Second - 1) / time.Second)
+	if secs < 1 {
+		secs = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	writeError(w, http.StatusTooManyRequests, "too many upload requests")
+	return false
 }
 
 func writeShareErr(w http.ResponseWriter, err error) {

@@ -84,6 +84,8 @@
   --warning: #d97706;
   --warning-soft: #fffbeb;
   --warning-soft-fg: #b45309;
+  --folder-bg: #fef3c7;
+  --folder-fg: #b45309;
   --storage-seg-video: #52525b;
   --storage-seg-doc: #a1a1aa;
   --storage-seg-other: #d4d4d8;
@@ -120,6 +122,8 @@
   --warning: #f59e0b;
   --warning-soft: #2b200c;
   --warning-soft-fg: #fcd34d;
+  --folder-bg: #2b200c;
+  --folder-fg: #fcd34d;
   --storage-seg-video: #71717a;
   --storage-seg-doc: #52525b;
   --storage-seg-other: #3f3f46;

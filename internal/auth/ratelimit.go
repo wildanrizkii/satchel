@@ -49,11 +49,16 @@ func (rl *RateLimiter) Allow(key string) bool {
 }
 
 func (rl *RateLimiter) Reserve(key string) bool {
+	ok, _ := rl.ReserveWait(key)
+	return ok
+}
+
+func (rl *RateLimiter) ReserveWait(key string) (bool, time.Duration) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
 	if rl.maxAttempts <= 0 {
-		return false
+		return false, rl.window
 	}
 	hk := hashRateLimitKey(key)
 	now := time.Now()
@@ -61,13 +66,17 @@ func (rl *RateLimiter) Reserve(key string) bool {
 	active := pruneTimestamps(rl.entries[hk], cutoff)
 	if len(active) >= rl.maxAttempts {
 		rl.entries[hk] = active
-		return false
+		wait := active[0].Add(rl.window).Sub(now)
+		if wait < time.Second {
+			wait = time.Second
+		}
+		return false, wait
 	}
 	if _, exists := rl.entries[hk]; !exists && len(rl.entries) >= rl.maxKeys {
 		rl.evictLocked(cutoff)
 	}
 	rl.entries[hk] = append(active, now)
-	return true
+	return true, 0
 }
 
 func (rl *RateLimiter) RecordFailure(key string) {

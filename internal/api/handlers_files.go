@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"satchel/internal/auth"
 	"satchel/internal/storage"
 )
 
@@ -451,8 +450,7 @@ func (s *server) handleUploadsInit(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.uploadRL.Reserve(auth.RateLimitIP(s.clientIP(r))) {
-		writeError(w, http.StatusTooManyRequests, "too many upload requests")
+	if !s.reserveUpload(w, r) {
 		return
 	}
 
@@ -536,8 +534,7 @@ func (s *server) handleUploadsComplete(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.uploadRL.Reserve(auth.RateLimitIP(s.clientIP(r))) {
-		writeError(w, http.StatusTooManyRequests, "too many upload requests")
+	if !s.reserveUpload(w, r) {
 		return
 	}
 	id := r.PathValue("id")

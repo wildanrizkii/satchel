@@ -365,13 +365,30 @@ function DropBoxView({
           ...prev,
         ]);
         onUploadedRefreshRef.current();
-        toast.success(`"${task.file.name}" berhasil diunggah.`);
       },
-      onFileError: (task, errMsg) => {
+      onFileError: (_task, errMsg) => {
         if (errMsg.toLowerCase().includes("auth") || errMsg.toLowerCase().includes("passcode")) {
           onAuthLostRef.current();
         }
-        toast.error(`Gagal mengunggah "${task.file.name}": ${errMsg}`);
+      },
+      onBatchComplete: (summary) => {
+        if (summary.failed === 0) {
+          if (summary.succeeded === 1 && summary.lastSucceededTask) {
+            toast.success(`"${summary.lastSucceededTask.file.name}" berhasil diunggah.`);
+          } else {
+            toast.success(`${summary.succeeded} file berhasil diunggah.`);
+          }
+        } else if (summary.succeeded === 0) {
+          if (summary.failed === 1 && summary.lastFailedTask) {
+            toast.error(
+              `Gagal mengunggah "${summary.lastFailedTask.file.name}": ${summary.lastError}`,
+            );
+          } else {
+            toast.error(`Gagal mengunggah ${summary.failed} file.`);
+          }
+        } else {
+          toast.warning(`${summary.succeeded} berhasil diunggah, ${summary.failed} gagal.`);
+        }
       },
     });
     queueRef.current = queue;
@@ -1231,15 +1248,32 @@ function FolderShareBrowser({
     if (!isEditor) return;
     const queue = new UploadQueue({
       onChange: (next) => setUploadTasks(next),
-      onFileComplete: (task) => {
+      onFileComplete: () => {
         refreshShareFiles();
-        toast.success(`"${task.file.name}" berhasil diunggah.`);
       },
-      onFileError: (task, errMsg) => {
+      onFileError: (_task, errMsg) => {
         if (errMsg.toLowerCase().includes("auth") || errMsg.toLowerCase().includes("passcode")) {
           onAuthLostRef.current();
         }
-        toast.error(`Gagal mengunggah "${task.file.name}": ${errMsg}`);
+      },
+      onBatchComplete: (summary) => {
+        if (summary.failed === 0) {
+          if (summary.succeeded === 1 && summary.lastSucceededTask) {
+            toast.success(`"${summary.lastSucceededTask.file.name}" berhasil diunggah.`);
+          } else {
+            toast.success(`${summary.succeeded} file berhasil diunggah.`);
+          }
+        } else if (summary.succeeded === 0) {
+          if (summary.failed === 1 && summary.lastFailedTask) {
+            toast.error(
+              `Gagal mengunggah "${summary.lastFailedTask.file.name}": ${summary.lastError}`,
+            );
+          } else {
+            toast.error(`Gagal mengunggah ${summary.failed} file.`);
+          }
+        } else {
+          toast.warning(`${summary.succeeded} berhasil diunggah, ${summary.failed} gagal.`);
+        }
       },
     });
     queueRef.current = queue;

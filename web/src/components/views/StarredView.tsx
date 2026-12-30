@@ -143,7 +143,7 @@ export function StarredView({ onNavigatePath, onBrowseAll, baseUrl }: StarredVie
                       onClick={() => onNavigatePath(folder.rel_path)}
                       className="flex min-w-0 flex-1 items-center gap-3 text-left"
                     >
-                      <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)] text-[var(--fg-muted)]">
+                      <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-[var(--folder-bg)] text-[var(--folder-fg)]">
                         <Folder className="h-4 w-4" aria-hidden="true" />
                       </span>
                       <div className="min-w-0">
@@ -216,9 +216,9 @@ export function StarredView({ onNavigatePath, onBrowseAll, baseUrl }: StarredVie
                 aria-label="Starred files table"
                 className="overflow-x-auto rounded-xl border border-[var(--border)] bg-[var(--surface)] shadow-[var(--shadow-card)]"
               >
-                <table className="w-full min-w-[620px] border-collapse text-left">
+                <table className="w-full min-w-[620px] border-separate border-spacing-0 text-left">
                   <thead>
-                    <tr className="border-b border-[var(--border)] bg-[var(--bg)] text-xs font-medium text-[var(--fg-muted)]">
+                    <tr className="text-xs font-medium text-[var(--fg-muted)] [&_th]:border-b [&_th]:border-[var(--border)] [&_th]:bg-[var(--bg)]">
                       <th scope="col" className="px-4 py-3">
                         File Name
                       </th>
@@ -236,7 +236,7 @@ export function StarredView({ onNavigatePath, onBrowseAll, baseUrl }: StarredVie
                       </th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-[var(--border)] text-sm">
+                  <tbody className="text-sm [&_td]:border-b [&_td]:border-[var(--border)] [&_tr:last-child_td]:border-b-0">
                     {filteredFiles.map((file) => (
                       <tr
                         key={file.rel_path}

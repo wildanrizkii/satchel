@@ -185,7 +185,7 @@ function renderRouteFallback(
               </div>
               <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
                 <div className="flex items-center gap-3.5 min-w-0">
-                  <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border border-[var(--border)] bg-[var(--surface)] text-[var(--fg-muted)]">
+                  <span className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-[var(--folder-bg)] text-[var(--folder-fg)]">
                     <Folder className="h-5 w-5" aria-hidden="true" />
                   </span>
                   <div className="min-w-0">
@@ -457,15 +457,30 @@ export function App() {
     () =>
       new UploadQueue({
         onChange: (tasks) => setUploadTasks(tasks),
-        onFileComplete: (task) => {
+        onFileComplete: () => {
           void queryClient.invalidateQueries({ queryKey: ["files"] });
           void queryClient.invalidateQueries({ queryKey: ["photos"] });
           void queryClient.invalidateQueries({ queryKey: ["storage"] });
           void queryClient.invalidateQueries({ queryKey: ["auth", "me"] });
-          toast.success(`"${task.file.name}" uploaded.`);
         },
-        onFileError: (task, error) => {
-          toast.error(`Failed to upload "${task.file.name}": ${error}`);
+        onBatchComplete: (summary) => {
+          if (summary.failed === 0) {
+            if (summary.succeeded === 1 && summary.lastSucceededTask) {
+              toast.success(`"${summary.lastSucceededTask.file.name}" uploaded.`);
+            } else {
+              toast.success(`${summary.succeeded} files uploaded.`);
+            }
+          } else if (summary.succeeded === 0) {
+            if (summary.failed === 1 && summary.lastFailedTask) {
+              toast.error(
+                `Failed to upload "${summary.lastFailedTask.file.name}": ${summary.lastError}`,
+              );
+            } else {
+              toast.error(`Failed to upload ${summary.failed} files.`);
+            }
+          } else {
+            toast.warning(`${summary.succeeded} uploaded, ${summary.failed} failed.`);
+          }
         },
       }),
     [queryClient],

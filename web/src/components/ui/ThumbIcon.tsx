@@ -58,7 +58,8 @@ export function EntryVisual({
     return (
       <div
         className={cn(
-          "flex aspect-[4/3] w-full items-center justify-center rounded-lg bg-[var(--surface-muted)]",
+          "flex aspect-[4/3] w-full items-center justify-center rounded-lg",
+          kind === "dir" ? "bg-[var(--folder-bg)]" : "bg-[var(--surface-muted)]",
           className,
         )}
       >
@@ -70,7 +71,8 @@ export function EntryVisual({
   return (
     <span
       className={cn(
-        "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-[var(--surface-muted)]",
+        "inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg",
+        kind === "dir" ? "bg-[var(--folder-bg)]" : "bg-[var(--surface-muted)]",
         className,
       )}
     >
