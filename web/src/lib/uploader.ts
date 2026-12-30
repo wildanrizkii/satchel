@@ -4,7 +4,7 @@ import type { UploadCompleteResponse, UploadSession } from "../types";
 export const DEFAULT_CHUNK_SIZE = 8 * 1024 * 1024;
 const MAX_CHUNK_RETRIES = 3;
 const MAX_RATE_LIMIT_RETRIES = 6;
-const MAX_RETRY_WAIT_MS = 30_000;
+const MAX_RETRY_WAIT_MS = 65_000;
 const DEFAULT_CONCURRENCY = 2;
 
 export type UploadStatus =
@@ -227,7 +227,11 @@ export async function uploadFileChunked(options: UploadFileOptions): Promise<Upl
             if (attempt >= MAX_CHUNK_RETRIES || !shouldRetryChunk(err)) {
               break;
             }
-            const delayMs = 500 * 2 ** attempt;
+            const fallbackDelayMs = 500 * 2 ** attempt;
+            const delayMs =
+              err instanceof ApiError && err.status === 429 && err.retryAfterMs !== undefined
+                ? Math.min(MAX_RETRY_WAIT_MS, Math.max(250, err.retryAfterMs))
+                : fallbackDelayMs;
             try {
               await sleep(delayMs, workerAbort.signal);
             } catch (sleepErr) {
